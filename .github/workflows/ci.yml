@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    name: Lint, format, types, build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen mypy
+      - run: uv build
+
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    env:
+      # The stack's server names this project in its cluster_name; the database tests refuse any
+      # other server.
+      COMPOSE_PROJECT_NAME: pytest-suite-policy
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Start the stack's PostgreSQL
+        run: docker compose up -d --wait postgres
+      # The suite runs on the runner rather than in the stack's tests service, so the test of a
+      # server of its own finds initdb: the runner image ships the PostgreSQL server programs.
+      - name: Point the suite at the stack and at the server programs
+        run: |
+          port=$(docker compose port postgres 5432 | cut -d: -f2)
+          echo "SUITE_POLICY_SERVER_URL=postgresql://postgres@127.0.0.1:${port}/postgres" >> "$GITHUB_ENV"
+          echo "SUITE_POLICY_PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)" >> "$GITHUB_ENV"
+      - run: uv sync --frozen
+      # CI is set, so a skipped test of a required kind fails the run.
+      - run: uv run --frozen pytest -p no:cacheprovider
+      - name: Remove the stack
+        if: always()
+        run: docker compose down -v

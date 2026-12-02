@@ -1,0 +1,58 @@
+# The stack this package's own tests run on (README: The checkout's own stack).
+#
+#   docker compose run --rm tests
+#
+# starts the database and runs the suite next to it, on the stack's own network: on Docker Desktop
+# a query through a published port takes about ten times as long as one made inside the stack.
+# The port is published all the same, on an address of the machine alone and a number Docker
+# picks, for the one test that still needs `initdb` on the machine (README, "Its own tests").
+services:
+  postgres:
+    image: postgres:17.11-bookworm
+    # cluster_name is how a test run recognises its own stack: only the server's start can set it.
+    # The data is thrown away with the stack, so nothing waits for the disk.
+    command:
+      - postgres
+      - -c
+      - cluster_name=${COMPOSE_PROJECT_NAME}
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      start_period: 20s
+      start_interval: 100ms
+
+  tests:
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    profiles: [tests]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /package
+    volumes:
+      - .:/package:ro
+      - venv:/venv
+      - uv-cache:/uv-cache
+    environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
+      SUITE_POLICY_SERVER_URL: postgresql://postgres@postgres/postgres
+      UV_PROJECT_ENVIRONMENT: /venv
+      UV_CACHE_DIR: /uv-cache
+      UV_LINK_MODE: copy
+      PYTHONDONTWRITEBYTECODE: "1"
+    entrypoint: [uv, run, --frozen, pytest, -p, "no:cacheprovider"]
+
+volumes:
+  venv:
+  uv-cache:

@@ -1,0 +1,87 @@
+[project]
+name = "pytest-suite-policy"
+version = "0.6.0"
+description = "A test methodology held by pytest: seven kinds of tests, a PostgreSQL database per process from a migrated template, rolled-back and committed fixtures, reference data checks, recorded providers, no network, no real waiting, time budgets."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Vlad Brusenskyi" }]
+requires-python = ">=3.12"
+dependencies = ["pytest>=9"]
+keywords = ["pytest", "testing", "postgresql", "sqlalchemy", "test-policy"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/brus-vl/pytest-suite-policy"
+Source = "https://github.com/brus-vl/pytest-suite-policy"
+Issues = "https://github.com/brus-vl/pytest-suite-policy/issues"
+Changelog = "https://github.com/brus-vl/pytest-suite-policy/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+sqlalchemy = ["psycopg[binary]>=3.1", "sqlalchemy>=2.0"]
+
+[project.entry-points.pytest11]
+suite_policy = "suite_policy.plugin"
+suite_policy_transactions = "suite_policy.transactions"
+suite_policy_waiting = "suite_policy.waiting"
+suite_policy_recordings = "suite_policy.recordings"
+suite_policy_footprint = "suite_policy.footprint"
+suite_policy_own_server = "suite_policy.own_server"
+suite_policy_hang = "suite_policy.hang"
+suite_policy_hermetic = "suite_policy.hermetic"
+suite_policy_races = "suite_policy.races"
+suite_policy_channels = "suite_policy.channels"
+
+[dependency-groups]
+dev = [
+    "psycopg[binary]>=3.1",
+    "pytest-xdist>=3.6",
+    "sqlalchemy>=2.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/suite_policy"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "compose.yaml", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+strict = true
+# The package reads no environment of its own beyond SUITE_POLICY_* (which a prefix may not name).
+suite_env_prefixes = ["none"]
+pytester_example_dir = "tests"
+# The plugin's own tests run inner suites through pytester; each of them is an integration test of
+# the plugin, so the inner runs get the time they need.
+suite_budgets = ["integration=30"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ANN", "PT"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+mypy_path = "src"
+# The tests are type-checked as strictly as the code.
+files = ["src", "tests"]

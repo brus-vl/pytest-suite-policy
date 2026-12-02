@@ -1,0 +1,421 @@
+# pytest-suite-policy
+
+A pytest plugin that holds a test methodology instead of describing it. Installing it is enough: it loads
+through pytest's entry points, every rule is on by default, and a test or a configuration that breaks a rule
+fails the run with a message that names the rule's section below.
+
+The rules come from one observation: a testing rule that lives only in prose drifts away within months. So each
+rule here is checked by the plugin, and each check has a planted violation in the package's own tests — a small
+suite that breaks the rule and must fail.
+
+The database rules assume PostgreSQL, and the transaction fixtures assume SQLAlchemy 2. Everything that does not
+touch a database works without either.
+
+## Contents
+
+- [Installing](#installing)
+- [The rules](#the-rules)
+  - [Kinds of tests](#kinds-of-tests)
+  - [The database](#the-database)
+  - [Reference data and footprints](#reference-data-and-footprints)
+  - [Providers and the network](#providers-and-the-network)
+  - [The process around a test](#the-process-around-a-test)
+  - [Skips and retries](#skips-and-retries)
+  - [Time budgets and hangs](#time-budgets-and-hangs)
+  - [The checkout's own stack](#the-checkouts-own-stack)
+- [The report](#the-report)
+- [Settings](#settings)
+- [Fixtures](#fixtures)
+- [Hooks](#hooks)
+- [Recordings](#recordings)
+- [What it does not do yet](#what-it-does-not-do-yet)
+- [Developing the package](#developing-the-package)
+- [License](#license)
+
+## Installing
+
+```toml
+[dependency-groups]
+dev = ["pytest-suite-policy[sqlalchemy]>=0.6,<0.7"]
+
+[tool.pytest.ini_options]
+strict = true
+suite_migrate = "alembic upgrade head"
+suite_migration_sources = ["migrations", "alembic.ini"]
+suite_env_prefixes = ["MYAPP_"]
+```
+
+The `postgres` extra brings psycopg 3, enough for a database per process; `sqlalchemy` adds SQLAlchemy 2 for the
+transaction fixtures. To use a version that is not on PyPI yet, pin a tag of this repository:
+
+```toml
+dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.6.0"]
+```
+
+It needs Python 3.12 or later and pytest 9 or later. The hard limit on hanging tests needs `SIGALRM`, so it is
+off on Windows, and the report says so.
+
+## The rules
+
+Each section says what a rule is for and what fails when it is broken. The settings named here are described in
+full under [Settings](#settings).
+
+### Kinds of tests
+
+A test checks behaviour on the narrowest kind that can still tell the truth about it. Fakes are for
+orchestration; the real database is for the truth about persistence; real parts together only for behaviour that
+exists where they meet. There are seven kinds:
+
+| Kind | What it checks | What it may touch |
+|---|---|---|
+| `unit` | domain rules: entities, values, calculations | code only |
+| `application` | a use case: branching, order of steps, retries, through fakes of its ports | fakes; no database, no app |
+| `database` | queries, constraints, mapping, repositories | the real database, in a transaction rolled back after the test |
+| `contract` | a boundary: an HTTP route, a message handler, a provider's answers decoded from recordings | the app with fakes behind it; no database |
+| `migration` | one schema or data transition | the real database, raised to the revision under test |
+| `integration` | behaviour that exists only across several real parts | the database with real commits, the whole app |
+| `e2e` | a person's task through the interface | a disposable stack |
+
+- **One kind per test.** A test with no kind marker, or with two, errors at setup. The marker
+  (`@pytest.mark.unit`, `@pytest.mark.database`, …) goes on the test, the class or the module. A test of no kind
+  is a test nobody decided how to run.
+- **A kind touches only what it may.** A `unit` or `application` test that requests a database or app fixture,
+  directly or through other fixtures, errors at setup; so does a `contract` test that reaches a database fixture,
+  and a `database` test that reaches a committing fixture. A fast test that quietly reaches the database is no
+  longer fast, and a rolled-back test that commits leaves state behind for the next one.
+- **The directory agrees with the marker.** A test under `tests/unit/` (the outermost directory named after a
+  kind) marked anything but `unit` errors at setup. The marker survives a moved file; the directory catches a
+  marker copied by mistake.
+
+Markers that say who wrote a test rather than what it checks — `acceptance` by default — may stand next to the
+kind.
+
+### The database
+
+Every process gets a database of its own, built from the product's migrations, and a test cleans up by rolling
+back rather than by truncating.
+
+- **A database per process and per run.** With `TEST_DATABASE_URL` set, every process (each xdist worker, or the
+  single process of a run without workers) creates its own database before collection, points
+  `TEST_DATABASE_URL` and `DATABASE_URL` at it, and drops it at the end. Two processes on one database produce
+  failures that cannot be told apart from a regression. The name carries the run and the process and fits
+  PostgreSQL's 63-byte limit without being cut; databases left by killed runs are dropped by age, and nothing is
+  dropped that the plugin did not name.
+- **The locale is probed.** The database is created with the encoding and locale of the base database, and one
+  that lower-cases non-Latin letters differently from Python refuses the run: in a `C` locale `lower()` leaves
+  them alone, and case-insensitive unique indexes then pass tests without catching duplicates.
+- **The schema comes from the migrations.** With a test database, the run refuses to start without
+  `suite_migrate`. The command runs once into a template database, and every process's database is a copy of it
+  (`CREATE DATABASE … TEMPLATE`). A schema built from ORM table definitions lacks what production has: triggers,
+  functions, data migrations. A failing command refuses the run with its output. A product with no migrations
+  writes `suite_migrate = none`, and the report prints that as a deviation.
+- **The migrated template is kept between runs.** With `suite_migration_sources` naming everything the migration
+  command reads, the template is kept and built again only when those files, the command, the server's version or
+  the base's locale change. A kept template accepts no connections, and it gets its name only after the
+  migrations succeeded. A listed source that does not exist refuses the run; `--suite-fresh-template` builds the
+  template again on request.
+- **Rolled back by default.** `suite_connection` and `suite_session` run the test inside a transaction that is
+  rolled back afterwards; a `commit()` in the code under test becomes a savepoint. The rollback is the cleanup,
+  so nothing is truncated or reseeded.
+- **Real commits only where asked.** `suite_committed_database_url` and `suite_committed_engine` commit for real
+  and copy the template back over the process's database after the test. They are for what only a commit shows:
+  two sessions competing for a row, deferred constraints, anything delivered after a commit. Without
+  `suite_migrate` they error.
+- **A lock timeout.** The package's connections carry `lock_timeout` (5 s by default), so a transaction left open
+  fails the next test with a named table instead of hanging the run.
+- **A race waits for the database, not for time.** `suite_until_blocked()` returns once a session waits on a lock
+  another session holds, and fails the test when none does within its limit. A `sleep` between two sessions
+  catches the defect only when the schedule happens to be lucky.
+- **A server of its own for server-wide state.** Transaction ids, snapshots, locks and `pg_stat_activity` are
+  shared by every database on a server, so a test that reads them on a shared server waits for other people's
+  work. `suite_own_server_url` starts a throwaway cluster for such tests.
+
+### Reference data and footprints
+
+Migrations often carry reference data: currencies, rates, catalogues. Tests may use it; what breaks suites is
+assuming what else is in the table. A test asserts about its own rows, found by key, never about the whole table;
+it never creates a row that reference data owns; and it never deletes or rewrites reference data to get a clean
+table.
+
+- **The noisy run.** With `--suite-noise`, the product's `pytest_suite_reference_noise` hook adds plausible extra
+  rows to every reference table of the template. A test that counts or ranks across a whole table fails in this
+  run instead of on the day real reference data arrives. The noisy run refuses to start without the hook.
+- **Reference data is unchanged after every test.** In the noisy run the plugin photographs the reference rows
+  and checks after each test, before the rollback, that every one is still there unchanged. A test that deleted
+  or rewrote one errors at teardown; a row the test added under its own key passes.
+- **A command states its whole footprint** (a trial). Finding your own row by key does not see a stray row the
+  code wrote into another table. `suite_footprint` counts and checksums the rows of every table before and after
+  the action, and `change.assert_only(gained=…, lost=…, changed=…)` fails when anything else changed.
+- **A refusal changes nothing.** `change.assert_nothing_changed()` fails a forbidden attempt that wrote anything,
+  naming the tables: a refusal that answered 403 and wrote anyway is a leak no positive test sees.
+
+The footprint check is a trial because it costs a query per action. Its time is a line of the report, with its
+share of the run's test time, and above 5% the report warns that it costs more than it gives.
+
+### Providers and the network
+
+- **Providers answer from recordings.** `suite_recorded_server` serves recordings of a provider's real answers
+  from a small HTTP server on loopback, one per test, so the code goes through its real HTTP client, timeouts and
+  headers. A recording without a passport — when it was taken, from which API version, by which request — does
+  not load, and a call no recording answers fails the test even when the code swallowed the error.
+- **A recording says what it hid.** Recordings are committed, so personal data and secrets are replaced with
+  `REDACTED` first. `passport.redacted` lists every replaced field; a recording whose list is absent, names a
+  field the answer lacks or that still holds a value, or leaves a `REDACTED` unlisted does not load. A field
+  deleted instead of replaced would later read as one the provider may leave out.
+- **No network.** Every outbound connection except loopback, Unix sockets, the database hosts and the hosts in
+  `suite_network_allow_hosts` raises `OutboundConnectionRefused`. It is not an `OSError`, so production code
+  that catches network errors cannot swallow it.
+- **The stand's channels are local.** The network gate covers the test process only. A test that drives a second
+  process — an engine, a worker — does not see where that process sends mail, push messages or texts. The
+  product's `pytest_suite_outbound_channels()` hook names them, and the run refuses to start when one is not
+  loopback, a Unix socket, a database host or a listed host.
+
+### The process around a test
+
+The process a test runs in is a dependency like the database, and it must be the same on every machine.
+
+- **The product's environment is removed.** A test that reads the developer's variables or `.env` talks to their
+  database and passes on one machine only. Before the product's `conftest.py` is imported, every variable
+  starting with one of `suite_env_prefixes` is removed, so only what the suite sets itself is seen. The setting
+  is required; a product that reads no environment of its own writes `none`, and the report prints it as a
+  deviation. A prefix that would remove `PATH`, `HOME`, `LC_*`, `TZ` or the package's own variables is refused.
+- **The clock zone and the locale are pinned.** The process, its subprocesses and libpq sessions (`PGTZ`) run in
+  `suite_timezone` and `suite_locale`. The default zone, `Pacific/Chatham` (+12:45 or +13:45), is deliberately
+  far from UTC and not a whole hour away, so code that assumes UTC, a whole-hour offset or one date for "today"
+  fails in the suite rather than for a user. A zone or locale the machine lacks refuses the run instead of
+  falling back to UTC.
+- **State is reset after every test.** The product's `pytest_suite_reset_state()` hooks run after every teardown,
+  failed tests included. Caches, rate limiters and singletons left behind fail a later test, and only when the
+  order changes.
+- **No real waiting in fast kinds.** `time.sleep` and `asyncio.sleep` with a pause above zero fail a `unit`,
+  `application` or `contract` test, even when the code caught the refusal; such a test moves an injected clock
+  instead. This catches what a linter cannot see, such as a retry library sleeping inside itself.
+  `asyncio.sleep(0)` stays allowed.
+
+### Skips and retries
+
+- **Strictness.** The run refuses to start without `strict = true`, so an unknown marker fails and an `xfail`
+  that passes fails the run.
+- **No retries.** The run refuses to start with `pytest-rerunfailures` or `flaky` installed. A test that passes
+  on the second attempt is a defect in the test or in the code.
+- **No silent skips.** A skipped test of a required kind (`database`, `migration`, `integration` by default)
+  fails the run in CI (`--suite-ci`, or the `CI` variable set to `true`) and is a warning elsewhere. "Not
+  checked" is not "green".
+
+### Time budgets and hangs
+
+- **A budget per kind.** A test over its kind's budget fails the run unless it is marked
+  `slow(max_seconds=..., reason=...)`, and then it fails over `max_seconds`. The defaults, in seconds:
+
+  | unit | application | contract | database | migration | integration | e2e |
+  |---|---|---|---|---|---|---|
+  | 0.2 | 0.5 | 1 | 2 | 5 | 10 | 60 |
+
+  `SUITE_BUDGET_FACTOR` in the environment multiplies every budget on a slower machine; it cannot be below 1.
+- **A hang fails with its name.** A budget is checked after the test returns, so a test that never returns
+  escapes it: the CI job is cut off by its own timeout and nothing says which test hung. Every phase — setup,
+  call, teardown — runs under a hard limit, the budget times `suite_hang_factor`, at least 30 s. Past it the test
+  is interrupted and fails, even when the code caught the interruption; code that keeps hanging is ended 15 s
+  later by `faulthandler`, which prints every thread's stack. `pytest-timeout` refuses the run, since it arms the
+  same signal.
+
+### The checkout's own stack
+
+Several people or agents may work on one product at once, each in a checkout of their own. A database server
+installed on the machine keeps whatever runs leave on it, and a server shared by two checkouts lets them get in
+each other's way. So tests run only against the database of the checkout's own Docker Compose stack.
+
+With a test database, the run compares the server's `cluster_name` with the checkout's compose project
+(`COMPOSE_PROJECT_NAME`, else the folder's name as Compose spells it). Only the server's own start can set
+`cluster_name`, so a client cannot claim it. A server installed on the machine names no stack, and another
+checkout's names another; both are refused before anything is created or dropped on them.
+
+The product's compose file starts its test database like this:
+
+```yaml
+services:
+  postgres:
+    image: postgres:17
+    command: [postgres, -c, "cluster_name=${COMPOSE_PROJECT_NAME}", -c, fsync=off]
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+```
+
+The stack should cost no speed: start it once and keep it up between runs; run the suite inside it, next to the
+database, because under Docker Desktop a query through a published port is several times slower; keep the test
+data in memory; and let the health check answer as soon as the server is ready. This repository's own
+[`compose.yaml`](compose.yaml) is a complete example. `suite_stack_server = false` switches the check off while a
+product's tests move to a stack, and the report says so.
+
+## The report
+
+Every run ends with a `suite policy` section: tests, call time and setup time per kind, the slowest test of each,
+the hang limit, the zone and locale, the outbound channels, the time spent in footprint checks, budget overruns,
+required-kind skips, and every deviation the configuration declares.
+
+## Settings
+
+All in `[tool.pytest.ini_options]`. Every setting but `suite_env_prefixes` and `suite_migrate` has a default that
+matches the rules above.
+
+| Setting | Default |
+|---|---|
+| `suite_kinds` | `unit application database contract migration integration e2e` |
+| `suite_origins` | `acceptance` (markers that say who wrote a test, not its kind) |
+| `suite_pure_kinds` | `unit application`: neither database nor app |
+| `suite_no_database_kinds` | `contract`: the app, not the database |
+| `suite_rollback_kinds` | `database`: the database, never a committing fixture |
+| `suite_database_fixtures` | the package's database fixtures and `db_url db_session engine migrated_engine` |
+| `suite_app_fixtures` | `app client settings` |
+| `suite_commit_fixtures` | `suite_committed_database_url suite_committed_engine suite_own_server_url` |
+| `suite_extra_database_fixtures`, `suite_extra_app_fixtures`, `suite_extra_commit_fixtures` | none; the product's own fixtures, added to the lists above |
+| `suite_required_kinds` | `database migration integration` |
+| `suite_sleep_guard_kinds` | `unit application contract` |
+| `suite_budgets` | `kind=seconds` lines overriding the default budgets |
+| `suite_kind_check` | `true`; `false` only while an existing suite is being marked, and the report says so |
+| `suite_kind_directories` | `true` |
+| `suite_network_gate` | `true` |
+| `suite_network_allow_hosts` | none |
+| `suite_database_env` | `TEST_DATABASE_URL DATABASE_URL`; the first is the source, all set ones are redirected |
+| `suite_database_unicode_probe` | `true` |
+| `suite_stack_server` | `true`; `false` only until the product's tests move to a compose stack, and the report says so |
+| `suite_database_stale_hours` | `6` |
+| `suite_migrate` | required with a test database: the shell command that migrates the database the source variable names, or `none` for a product without migrations |
+| `suite_migration_sources` | none: the migrations run at the start of every run. With the files and folders the migrated schema is made from — everything the migration command reads — the template is kept between runs |
+| `suite_lock_timeout` | `5s` |
+| `suite_env_prefixes` | required: names or prefixes of the product's environment variables, removed before the suite starts; `none` for a product that reads no environment of its own |
+| `suite_timezone` | `Pacific/Chatham`; `UTC` or another zone is a stated choice the report prints |
+| `suite_locale` | `C.UTF-8` |
+| `suite_hang_factor` | `10`: the hard limit of a phase is its budget times this, never under 30 s; at least 1 |
+
+Environment variables the package reads: `SUITE_BUDGET_FACTOR` multiplies every budget; `SUITE_POLICY_PG_BIN`
+names the directory with `initdb` and `pg_ctl` when `pg_config` is not on the path.
+
+Command-line options: `--suite-ci` (CI behaviour without the `CI` variable), `--suite-noise` (the noisy run),
+`--suite-fresh-template` (build the kept template again).
+
+## Fixtures
+
+| Fixture | Scope | Kinds | What it is |
+|---|---|---|---|
+| `suite_database_url` | session | not `unit`, `application`, `contract` | this process's database URL, spelled like the source variable; skips without one |
+| `suite_engine` | session | as above | a SQLAlchemy engine on it (psycopg 3, `pool_pre_ping`, lock timeout) |
+| `suite_connection` | test | as above | a connection in a transaction rolled back after the test |
+| `suite_session` | test | as above | a session on that connection, `join_transaction_mode="create_savepoint"` |
+| `suite_committed_database_url` | test | `migration`, `integration`, `e2e` | the database for real commits, copied back from the template afterwards |
+| `suite_committed_engine` | test | as above | an engine on it |
+| `suite_own_server_url` | session | as above | a migrated database on a throwaway cluster of the process's own |
+| `suite_until_blocked` | test | as above | `suite_until_blocked(sessions=1, limit=5.0)`: wait until that many sessions wait on a lock |
+| `suite_footprint` | test | not `unit`, `application`, `contract` | `with suite_footprint(connection) as change: …` then `change.assert_only(gained=…, lost=…, changed=…)`, or `change.assert_nothing_changed()` for a refusal |
+| `suite_recorded_server` | test | any | `provider = suite_recorded_server("tests/recordings/bank")`; `provider.url`, `provider.requests` |
+
+A footprint around a command:
+
+```python
+@pytest.mark.database
+def test_a_bet_debits_the_wallet(suite_session, suite_connection, suite_footprint):
+    with suite_footprint(suite_connection) as change:
+        place_bet(suite_session, player, amount)
+    change.assert_only(gained={"bets": 1}, changed={"wallets"})
+```
+
+A product with an async engine builds its own session on `suite_database_url` the same way `suite_session` is
+built, and lists that fixture in `suite_extra_database_fixtures`. Engines that live across tests should ping
+before use: a committed test's reset cuts their connections.
+
+## Hooks
+
+Defined in the product's `conftest.py`.
+
+`pytest_suite_reference_noise(database_url)`: add plausible extra rows to every reference table of the template.
+Called once per run with `--suite-noise`; the noisy run refuses to start without it.
+
+`pytest_suite_outbound_channels()`: return `[(name, address), …]` for every channel the stand sends through —
+`("mail", "smtp://127.0.0.1:1025")` — read from the settings the second process really uses. The run refuses to
+start when one is not local; the report lists them, or says none were declared.
+
+`pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
+singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.
+
+## Recordings
+
+One JSON file per route:
+
+```json
+{
+  "passport": {
+    "taken_at": "2026-10-02", "api_version": "2024-06-01", "request": "POST /v1/charges, card 4242, sandbox",
+    "redacted": ["customer.email", "header:Set-Cookie"]
+  },
+  "request": {"method": "POST", "path": "/v1/charges"},
+  "responses": [
+    {"status": 429, "headers": {"Retry-After": "1"}, "json": {"error": "rate_limited"}},
+    {"status": 200, "json": {"id": "ch_1", "status": "succeeded"}}
+  ]
+}
+```
+
+Call *n* gets response *n*; the last answers every later call, so "throttled, then the retry succeeds" is two
+responses and no counter in the test. A recording that was not taken from the provider adds
+`"constructed": "<why>"` to its passport.
+
+`redacted` lists every field replaced by `"REDACTED"` before the recording was committed — a key path into the
+JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`), or `header:<name>` — and is
+`[]` when the answer holds nothing to hide. Every listed field must be present and equal `REDACTED`, and every
+`REDACTED` must be listed. Text bodies are not checked yet.
+
+## What it does not do yet
+
+- A `database` test that commits through the product's own fixture rather than the package's is not caught.
+- Async SQLAlchemy fixtures; the product builds them on `suite_database_url`.
+- Network failures in recorded answers (a body that trickles, a body cut short, a dropped connection).
+- A generic migration check (every revision upgrades its predecessor with rows in it), coverage floors and
+  mutation sampling.
+- A product's settings that read `.env` themselves while the tests run: the variables are removed, the file is
+  not.
+- `PGTZ` reaches libpq clients (psycopg); asyncpg ignores it, and its connections need the zone set by the
+  product.
+- A server of its own (`suite_own_server_url`) is started with `initdb` on the machine, not from the stack's
+  image.
+
+## Developing the package
+
+The package's own suite runs on its own compose stack, next to its database, as the rules above ask of every
+product:
+
+```bash
+docker compose run --rm tests
+```
+
+Arguments after `tests` go to pytest. `docker compose down -v` removes the stack with everything it wrote.
+
+Each rule has a planted violation in `tests/`: an inner suite, run through `pytester`, that breaks the rule and
+must fail. The database tests need a PostgreSQL server that names a compose stack; `SUITE_POLICY_SERVER_URL`
+names it, and the stack sets it. On any other server they skip.
+
+One test cannot run inside the stack yet. A server of its own is still started with `initdb`, which the `tests`
+service does not have, so that test skips there and the report says so. It runs from the machine against the
+stack's database:
+
+```bash
+docker compose up -d --wait postgres
+port=$(docker compose port postgres 5432 | cut -d: -f2)
+SUITE_POLICY_SERVER_URL=postgresql://postgres@127.0.0.1:$port/postgres uv run pytest tests/test_own_server.py
+```
+
+The other gates:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy
+```
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same gates, and the whole suite — the test of
+a server of its own included — on Python 3.12 and 3.13 against the stack's PostgreSQL.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 Vlad Brusenskyi, see [NOTICE](NOTICE).

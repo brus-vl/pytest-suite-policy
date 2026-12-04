@@ -552,7 +552,16 @@ Rejected options:
 
 ## Decided during implementation
 
-None yet.
+| # | Fork | Chosen | Why | Alternative | How to undo | Kind | Verdict |
+|---|---|---|---|---|---|---|---|
+| D1 | How a refused configuration ends the run | `pytest.UsageError` from `pytest_configure`: exit code 4 (`USAGE_ERROR`), the message on standard error, no test runs | pytest's own way to say the command line or configuration is wrong; a CI log shows it first | a collection error per test, exit code 2 | raise a collection error from `MigrationChainFile.collect` instead | technical | |
+| D2 | The text of a failure | `step <step>, revision <id> (<file>):` or `step <step>, <config file>[, heads …]:`, then the error on the next line, rendered with `pytrace=False` | the step, the revision and the file come first, as criterion 7 asks; no traceback of the package | a traceback ending in the package's code | change `_CheckItem.fail` | technical | |
+| D3 | Where Alembic's missing step API surfaces | the runner answers every command with the error naming the installed version and 1.19, so the first command — reading the chain — fails step `setup` | the chain is read in setup, so the failure lands where Contract places it | a check in `pytest_configure` that imports Alembic in the test process | move the check to `pytest_configure` | technical | |
+| D4 | How the test process knows it has read everything the runner printed before an answer | the runner writes a marker line to standard error right before each answer; the error of a failed command carries the last lines up to that marker | without it the tail added to an error could be cut short by thread timing | read standard error with a fixed delay | drop the marker and the wait in `_Tail` | technical | |
+| D5 | A hang in `models_match` | `runtest` lets the hang guard's interruption end the call quietly, so the report shows the guard's message naming the test and the limit, not a traceback through the runner | the hang message is the one that says what to do | the default traceback through `alembic_runner` | remove the `except hang.TestHung` in `ModelsMatch.runtest` | technical | |
+| D6 | The text for two heads and for an empty chain | names the heads and the configuration file and says to join them with a merge revision (`alembic merge heads`); an empty chain says there is nothing to check | the fix is the command a developer runs next | the bare count | change `OneHead.runtest` | technical | |
+| D7 | What the newest-Alembic CI job runs | the tests of the migration check only, on Python 3.13, after `uv pip install --upgrade alembic` past the lock | only these tests reach Alembic; the rest of the suite does not change with its version | the whole suite once more | widen the job's `pytest` line | technical | |
+| D8 | What the README says about an async `env.py` | "has not been tried" under "What it does not do yet"; no async variant in the tests | the products in mind write `env.py` synchronous (approval note); a claim of support would be untested | claim support | add a test with an async `env.py` and drop the line | technical | |
 
 ## Out of scope
 

@@ -23,17 +23,26 @@ caller opens the connection and closes it before Alembic runs again.
 
 from __future__ import annotations
 
+import itertools
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+
+from suite_policy.schema_snapshot import changed_tables, tables_of
 
 if TYPE_CHECKING:
     import psycopg
 
     from suite_policy.schema_snapshot import Snapshot
 
+    Connection = psycopg.Connection[tuple[object, ...]]
+
 RowsFor = Callable[[str, str, int], Sequence[Mapping[str, object]] | None]
 """The product's hook: ``(revision, table, serial)`` → rows, or ``None`` for "generate"."""
+
+HOOK = "pytest_suite_migration_rows"
 
 
 class CannotFill(RuntimeError):
@@ -64,43 +73,580 @@ class Inserted:
     """``(relation, ctid)`` pairs, ``relation`` as ``schema.table``."""
 
 
+@dataclass(frozen=True)
+class _Column:
+    name: str
+    sql_type: str
+    """The column's type as SQL spells it (``format_type``), the cast every value goes through."""
+    not_null: bool
+    left_to_database: bool
+    """An identity or generated column, or one whose default draws from a sequence."""
+    kind: _ValueType
+    element: _ValueType | None
+    """The element type of an array column."""
+
+
+@dataclass(frozen=True)
+class _ValueType:
+    """What a generated value is made from: the type itself, or a domain's base type."""
+
+    name: str
+    category: str
+    typtype: str
+    modifier: int
+    first_label: str | None
+
+
+@dataclass(frozen=True)
+class _ForeignKey:
+    columns: tuple[str, ...]
+    target: str
+    target_columns: tuple[str, ...]
+    one_to_one: bool
+
+
+@dataclass(frozen=True)
+class _Table:
+    name: str
+    columns: tuple[_Column, ...]
+    keys: tuple[_ForeignKey, ...]
+
+    def column(self, name: str) -> _Column | None:
+        return next((column for column in self.columns if column.name == name), None)
+
+
 class RowGenerator:
     """Puts rows into tables for one walk, keeping the counter its values come from."""
 
     def __init__(self, rows_for: RowsFor, version_table: str) -> None:
-        raise NotImplementedError
+        self._rows_for = rows_for
+        self._version_table = version_table
+        self._counter = itertools.count(1)
 
     def tables_to_fill(
         self,
-        connection: psycopg.Connection[tuple[object, ...]],
+        connection: Connection,
         previous: Snapshot,
         current: Snapshot,
     ) -> list[str]:
         """The tables created or changed between ``previous`` and ``current`` and every empty
         table, never the version table or a partition, in the order their foreign keys point."""
-        raise NotImplementedError
+        roots = _roots(connection)
+        changed = {roots.get(table, table) for table in changed_tables(previous, current)}
+        chosen = [
+            table
+            for table in tables_of(current)
+            if table != self._version_table
+            and roots.get(table) == table
+            and (table in changed or _empty(connection, table))
+        ]
+        return _in_key_order(chosen, _references(connection, chosen))
 
     def fill(
         self,
-        connection: psycopg.Connection[tuple[object, ...]],
+        connection: Connection,
         revision: str,
         tables: Sequence[str],
     ) -> list[Inserted]:
         """Put rows into ``tables``, in that order; raise :class:`CannotFill`."""
-        raise NotImplementedError
+        import psycopg
+
+        inserted: list[Inserted] = []
+        writing = [tables[0] if tables else ""]
+        try:
+            with connection.transaction():
+                connection.execute("set constraints all deferred")
+                for table in tables:
+                    writing[0] = table
+                    self._fill_table(connection, revision, table, (), writing, inserted)
+        except psycopg.Error as error:
+            named = _table_named(error) or writing[0]
+            raise CannotFill(named, _error_text(error)) from error
+        return inserted
+
+    def _ask(self, revision: str, table: str) -> list[Mapping[str, object]]:
+        serial = next(self._counter)
+        try:
+            answer = self._rows_for(revision, table, serial)
+        except Exception as error:
+            raise CannotFill(
+                table, f"the hook {HOOK} raised {type(error).__name__}: {error}"
+            ) from error
+        if answer is None:
+            return [{}]
+        rows = list(answer)
+        if not rows:
+            raise CannotFill(
+                table,
+                f"the hook {HOOK} gave an empty list of rows; give at least one row, or None to "
+                "let the check generate one",
+            )
+        if not all(isinstance(row, Mapping) for row in rows):
+            raise CannotFill(table, f"the hook {HOOK} gave rows that are not mappings: {rows!r}")
+        return rows
+
+    def _fill_table(
+        self,
+        connection: Connection,
+        revision: str,
+        table: str,
+        making: tuple[str, ...],
+        writing: list[str],
+        inserted: list[Inserted],
+    ) -> None:
+        """Put the rows of one table in: the hook's, or one generated row, and record them in
+        ``inserted``, after any row put into a referenced table first. ``making`` holds the tables
+        waiting for this one to give them a row to point at."""
+        shape = _shape(connection, table)
+        recorded: list[tuple[int, str]] = []
+        for given in self._ask(revision, table):
+            unknown = sorted(set(given) - {column.name for column in shape.columns})
+            if unknown:
+                raise CannotFill(
+                    table,
+                    f"the hook {HOOK} gave values for {', '.join(unknown)}, which the table "
+                    "does not have",
+                )
+            values: dict[str, object] = {name: value for name, value in given.items()}
+            for key in shape.keys:
+                if any(column in given for column in key.columns):
+                    continue
+                values.update(
+                    self._key_values(
+                        connection, revision, shape, key, (*making, table), writing, inserted
+                    )
+                )
+            for column in shape.columns:
+                if column.name in values or column.left_to_database:
+                    continue
+                values[column.name] = self._value(column)
+            writing[0] = table
+            recorded.append(_insert(connection, shape, values))
+        names = _relation_names(connection, {oid for oid, _ in recorded})
+        inserted.append(
+            Inserted(table=table, rows=tuple((names[oid], ctid) for oid, ctid in recorded))
+        )
+
+    def _key_values(
+        self,
+        connection: Connection,
+        revision: str,
+        shape: _Table,
+        key: _ForeignKey,
+        making: tuple[str, ...],
+        writing: list[str],
+        inserted: list[Inserted],
+    ) -> dict[str, object]:
+        """Values for a foreign key's columns: a row of the referenced table (one no row points at
+        yet, for a one-to-one key), a new one put in first when there is none, or NULL."""
+        nullable = all(
+            not column.not_null for column in shape.columns if column.name in key.columns
+        )
+        nothing: dict[str, object] = {column: None for column in key.columns}
+        if key.target == shape.name:
+            if nullable:
+                return nothing
+            raise CannotFill(
+                shape.name,
+                f"its key ({', '.join(key.columns)}) must point at a row of {shape.name} itself "
+                "and may not be null; make the key deferrable and give the row through the hook "
+                f"{HOOK}, which can make it point at itself",
+            )
+        found = _referenced_row(connection, shape.name, key)
+        if found is None and not nullable:
+            if key.target in making:
+                cycle = (*making[making.index(key.target) :], key.target)
+                raise CannotFill(
+                    shape.name,
+                    "the tables form a cycle of keys that may not be null: "
+                    f"{' -> '.join(cycle)}; make those keys deferrable and give rows that close "
+                    f"the cycle through the hook {HOOK}",
+                )
+            self._fill_table(connection, revision, key.target, making, writing, inserted)
+            found = _referenced_row(connection, shape.name, key)
+        if found is None:
+            return nothing
+        return dict(zip(key.columns, found, strict=True))
+
+    def _value(self, column: _Column) -> str:
+        if column.element is not None:
+            element = _generated(column.element, next(self._counter))
+            return "{" + json.dumps(element) + "}"
+        return _generated(column.kind, next(self._counter))
 
 
-def delete_inserted(
-    connection: psycopg.Connection[tuple[object, ...]], inserted: Sequence[Inserted]
-) -> None:
+def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> None:
     """Remove exactly the rows one fill put in, in one transaction with constraints deferred;
     raise ``RowsMoved`` when a table had fewer of them than the fill recorded."""
-    raise NotImplementedError
+    with connection.transaction():
+        connection.execute("set constraints all deferred")
+        for entry in reversed(inserted):
+            for relation, ctid in reversed(entry.rows):
+                deleted = connection.execute(
+                    f"delete from {_quoted(relation)} where ctid = %s::tid", (ctid,)
+                ).rowcount
+                if deleted != 1:
+                    raise RowsMoved(
+                        f"{entry.table}: a row the fill put in is no longer where it was "
+                        f"({relation} at {ctid}), so it cannot be removed"
+                    )
 
 
-def empty_tables(
-    connection: psycopg.Connection[tuple[object, ...]], tables: Sequence[str]
-) -> list[str]:
+def empty_tables(connection: Connection, tables: Sequence[str]) -> list[str]:
     """Remove every row of ``tables`` and of the tables whose foreign keys point at them; return
     every table emptied."""
-    raise NotImplementedError
+    pointing = _pointing_at(connection)
+    emptied: list[str] = []
+    waiting = list(tables)
+    while waiting:
+        table = waiting.pop(0)
+        if table in emptied:
+            continue
+        emptied.append(table)
+        waiting.extend(sorted(pointing.get(table, ())))
+    if emptied:
+        with connection.transaction():
+            connection.execute(f"truncate {', '.join(_quoted(table) for table in emptied)} cascade")
+    return emptied
+
+
+# --- reading the catalogue ------------------------------------------------------------------------
+
+_ROOTS = """
+    select n.nspname || '.' || c.relname, rn.nspname || '.' || r.relname
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    join pg_class r on r.oid = coalesce(pg_partition_root(c.oid), c.oid)
+    join pg_namespace rn on rn.oid = r.relnamespace
+    where c.relkind in ('r', 'p')
+"""
+
+_KEYS = """
+    select n.nspname || '.' || c.relname, rn.nspname || '.' || r.relname,
+        array(select a.attname::text from unnest(k.conkey) with ordinality as key_(number, place)
+            join pg_attribute a on a.attrelid = k.conrelid and a.attnum = key_.number
+            order by key_.place),
+        array(select a.attname::text from unnest(k.confkey) with ordinality as key_(number, place)
+            join pg_attribute a on a.attrelid = k.confrelid and a.attnum = key_.number
+            order by key_.place),
+        exists (select 1 from pg_index x where x.indrelid = k.conrelid and x.indisunique
+            and x.indpred is null and x.indexprs is null
+            and (select array_agg(v order by v) from unnest(x.indkey::smallint[]) v)
+                = (select array_agg(v order by v) from unnest(k.conkey) v))
+    from pg_constraint k
+    join pg_class c on c.oid = k.conrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    join pg_class r on r.oid = k.confrelid
+    join pg_namespace rn on rn.oid = r.relnamespace
+    where k.contype = 'f' and k.conparentid = 0 and k.conrelid = %s::regclass
+"""
+
+_POINTING = """
+    select rn.nspname || '.' || r.relname, cn.nspname || '.' || c.relname
+    from pg_constraint k
+    join pg_class r on r.oid = coalesce(pg_partition_root(k.confrelid), k.confrelid)
+    join pg_namespace rn on rn.oid = r.relnamespace
+    join pg_class c on c.oid = coalesce(pg_partition_root(k.conrelid), k.conrelid)
+    join pg_namespace cn on cn.oid = c.relnamespace
+    where k.contype = 'f'
+"""
+
+_COLUMNS = """
+    select a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+        a.attidentity <> '' or a.attgenerated <> ''
+            or coalesce(pg_get_expr(ad.adbin, ad.adrelid), '') like '%%nextval(%%',
+        v.typname, v.typcategory, v.typtype::text, vmod,
+        (select e.enumlabel from pg_enum e where e.enumtypid = v.oid
+            order by e.enumsortorder limit 1),
+        el.typname, el.typcategory, el.typtype::text,
+        (select e.enumlabel from pg_enum e where e.enumtypid = el.oid
+            order by e.enumsortorder limit 1)
+    from pg_attribute a
+    join pg_type t on t.oid = a.atttypid
+    cross join lateral (select case when t.typtype = 'd' then t.typbasetype else t.oid end as vtype,
+        case when t.typtype = 'd' then t.typtypmod else a.atttypmod end as vmod) as resolved
+    join pg_type v on v.oid = resolved.vtype
+    left join pg_type el on v.typcategory = 'A' and el.oid = v.typelem and v.typelem <> 0
+    left join pg_attrdef ad on ad.adrelid = a.attrelid and ad.adnum = a.attnum
+    where a.attrelid = %s::regclass and a.attnum > 0 and not a.attisdropped
+    order by a.attnum
+"""
+
+
+def _roots(connection: Connection) -> dict[str, str]:
+    """Every table, mapped to itself or, for a partition, to the partitioned table at its root."""
+    return {str(table): str(root) for table, root in connection.execute(_ROOTS).fetchall()}
+
+
+def _references(connection: Connection, tables: Sequence[str]) -> dict[str, list[tuple[str, bool]]]:
+    """For each of ``tables``, the other tables of the list its keys point at, and whether the key
+    may be null."""
+    chosen = set(tables)
+    found: dict[str, list[tuple[str, bool]]] = {table: [] for table in tables}
+    for table in tables:
+        shape = _shape(connection, table)
+        for key in shape.keys:
+            if key.target == table or key.target not in chosen:
+                continue
+            nullable = all(
+                not column.not_null for column in shape.columns if column.name in key.columns
+            )
+            found[table].append((key.target, nullable))
+    return found
+
+
+def _in_key_order(
+    tables: Sequence[str], references: Mapping[str, list[tuple[str, bool]]]
+) -> list[str]:
+    """``tables`` with every table after the tables its keys point at. In a cycle, a table whose
+    remaining keys may all be null goes first; otherwise the first in the given order."""
+    placed: list[str] = []
+    waiting = list(tables)
+    while waiting:
+
+        def unmet(table: str) -> list[tuple[str, bool]]:
+            return [
+                (target, nullable) for target, nullable in references[table] if target not in placed
+            ]
+
+        ready = next((table for table in waiting if not unmet(table)), None)
+        if ready is None:
+            ready = next(
+                (table for table in waiting if all(nullable for _, nullable in unmet(table))),
+                waiting[0],
+            )
+        waiting.remove(ready)
+        placed.append(ready)
+    return placed
+
+
+def _shape(connection: Connection, table: str) -> _Table:
+    columns = tuple(
+        _Column(
+            name=str(row[0]),
+            sql_type=str(row[1]),
+            not_null=bool(row[2]),
+            left_to_database=bool(row[3]),
+            kind=_ValueType(
+                name=str(row[4]),
+                category=str(row[5]),
+                typtype=str(row[6]),
+                modifier=int(str(row[7])),
+                first_label=None if row[8] is None else str(row[8]),
+            ),
+            element=(
+                None
+                if row[9] is None
+                else _ValueType(
+                    name=str(row[9]),
+                    category=str(row[10]),
+                    typtype=str(row[11]),
+                    modifier=-1,
+                    first_label=None if row[12] is None else str(row[12]),
+                )
+            ),
+        )
+        for row in connection.execute(_COLUMNS, (_quoted(table),)).fetchall()
+    )
+    keys = tuple(
+        _ForeignKey(
+            columns=tuple(map(str, _listed(row[2]))),
+            target=str(row[1]),
+            target_columns=tuple(map(str, _listed(row[3]))),
+            one_to_one=bool(row[4]),
+        )
+        for row in connection.execute(_KEYS, (_quoted(table),)).fetchall()
+    )
+    return _Table(name=table, columns=columns, keys=keys)
+
+
+def _pointing_at(connection: Connection) -> dict[str, set[str]]:
+    pointing: dict[str, set[str]] = {}
+    for target, source in connection.execute(_POINTING).fetchall():
+        if str(target) != str(source):
+            pointing.setdefault(str(target), set()).add(str(source))
+    return pointing
+
+
+def _empty(connection: Connection, table: str) -> bool:
+    found = connection.execute(f"select not exists (select 1 from {_quoted(table)})").fetchone()
+    return bool(found and found[0])
+
+
+def _referenced_row(
+    connection: Connection, table: str, key: _ForeignKey
+) -> tuple[object, ...] | None:
+    columns = ", ".join(f"r.{_identifier(name)}" for name in key.target_columns)
+    query = f"select {columns} from {_quoted(key.target)} as r"
+    if key.one_to_one:
+        matched = " and ".join(
+            f"t.{_identifier(mine)} = r.{_identifier(theirs)}"
+            for mine, theirs in zip(key.columns, key.target_columns, strict=True)
+        )
+        query += f" where not exists (select 1 from {_quoted(table)} as t where {matched})"
+    return connection.execute(query + " limit 1").fetchone()
+
+
+def _relation_names(connection: Connection, oids: set[int]) -> dict[int, str]:
+    if not oids:
+        return {}
+    rows = connection.execute(
+        "select c.oid::bigint, n.nspname || '.' || c.relname from pg_class c "
+        "join pg_namespace n on n.oid = c.relnamespace where c.oid = any(%s::oid[])",
+        (sorted(oids),),
+    ).fetchall()
+    return {int(str(oid)): str(name) for oid, name in rows}
+
+
+def _insert(connection: Connection, shape: _Table, values: Mapping[str, object]) -> tuple[int, str]:
+    from psycopg.types.json import Jsonb
+
+    names = [name for name in values if shape.column(name) is not None]
+    if names:
+        casts = []
+        parameters: list[object] = []
+        for name in names:
+            column = shape.column(name)
+            assert column is not None
+            value = values[name]
+            if isinstance(value, Mapping):
+                value = Jsonb(dict(value))
+            casts.append(f"cast(%s as {column.sql_type})")
+            parameters.append(value)
+        statement = (
+            f"insert into {_quoted(shape.name)} "
+            f"({', '.join(_identifier(name) for name in names)}) values ({', '.join(casts)})"
+        )
+    else:
+        statement = f"insert into {_quoted(shape.name)} default values"
+        parameters = []
+    found = connection.execute(
+        statement + " returning tableoid::bigint, ctid::text", parameters
+    ).fetchone()
+    assert found is not None
+    return int(str(found[0])), str(found[1])
+
+
+# --- values ---------------------------------------------------------------------------------------
+
+_EPOCH = datetime(2000, 1, 1)
+_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _base36(number: int) -> str:
+    text = ""
+    while True:
+        number, digit = divmod(number, 36)
+        text = _DIGITS[digit] + text
+        if not number:
+            return text
+
+
+def _generated(kind: _ValueType, number: int) -> str:
+    """The text of a value of ``kind`` made from ``number``, which the walk never gives twice."""
+    if kind.typtype == "e" and kind.first_label is not None:
+        return kind.first_label
+    name = kind.name
+    if name == "bool":
+        return "false"
+    if name == "int2":
+        return str(10_000 + number)
+    if name in ("int4", "int8", "oid"):
+        return str(1_000_000 + number)
+    if name == "numeric":
+        return _numeric(kind.modifier, number)
+    if name in ("float4", "float8"):
+        return f"{1_000_000 + number}.5"
+    if name == "money":
+        return str(number)
+    if name == "uuid":
+        return f"00000000-0000-4000-8000-{number:012x}"
+    if name == "date":
+        return (_EPOCH + timedelta(days=number)).date().isoformat()
+    if name == "timestamp":
+        return (_EPOCH + timedelta(seconds=number)).isoformat(sep=" ")
+    if name == "timestamptz":
+        return (_EPOCH + timedelta(seconds=number)).isoformat(sep=" ") + "+00:00"
+    if name == "time":
+        return (_EPOCH + timedelta(seconds=number % 86_400)).time().isoformat()
+    if name == "timetz":
+        return (_EPOCH + timedelta(seconds=number % 86_400)).time().isoformat() + "+00:00"
+    if name == "interval":
+        return f"{number} seconds"
+    if name in ("json", "jsonb"):
+        return json.dumps({"value": number})
+    if name == "bytea":
+        return f"\\x{number:08x}"
+    if name in ("inet", "cidr"):
+        address = f"10.{(number >> 16) & 255}.{(number >> 8) & 255}.{number & 255}"
+        return address + "/32" if name == "cidr" else address
+    if name == "macaddr":
+        return f"08:00:2b:{(number >> 16) & 255:02x}:{(number >> 8) & 255:02x}:{number & 255:02x}"
+    if name in ("bit", "varbit"):
+        bits = format(number, "b")
+        if name == "bit" and kind.modifier > 0:
+            bits = bits.zfill(kind.modifier)[-kind.modifier :]
+        return bits
+    if name == "xml":
+        return f"<value>{number}</value>"
+    if kind.category == "S":
+        return _text(kind, number)
+    if kind.category == "N":
+        return str(number)
+    return f"v{number}"
+
+
+def _text(kind: _ValueType, number: int) -> str:
+    """``v<number>``, or as many base-36 digits of it as a bounded length holds."""
+    text = f"v{number}"
+    limit = kind.modifier - 4 if kind.name in ("varchar", "bpchar") and kind.modifier > 4 else 0
+    if limit and len(text) > limit:
+        return _base36(number)[-limit:]
+    return text
+
+
+def _numeric(modifier: int, number: int) -> str:
+    if modifier < 4:
+        return str(1_000_000 + number)
+    precision = ((modifier - 4) >> 16) & 0xFFFF
+    scale = (modifier - 4) & 0xFFFF
+    room = precision - scale
+    if room <= 0:
+        return "0"
+    if 10**room > 1_000_000 + number:
+        return str(1_000_000 + number)
+    return str(number % 10**room)
+
+
+# --- names and errors -----------------------------------------------------------------------------
+
+
+def _listed(value: object) -> list[object]:
+    assert isinstance(value, list)
+    return value
+
+
+def _identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _quoted(table: str) -> str:
+    schema, _, name = table.partition(".")
+    return f"{_identifier(schema)}.{_identifier(name)}"
+
+
+def _table_named(error: psycopg.Error) -> str:
+    """The table the database's diagnostics name, as ``schema.table``; empty when they name
+    none."""
+    diagnostics = error.diag
+    if not diagnostics.table_name:
+        return ""
+    return f"{diagnostics.schema_name or 'public'}.{diagnostics.table_name}"
+
+
+def _error_text(error: psycopg.Error) -> str:
+    text = str(error).strip()
+    detail = error.diag.message_detail
+    if detail and detail not in text:
+        text += f" ({detail})"
+    return text

@@ -26,17 +26,23 @@ Commands, one JSON line each way:
 
 - ``{"command": "chain"}`` — the revisions and the heads (``alembic_chain.read_chain``);
 - ``{"command": "apply", "revisions": [...]}`` — one upgrade step per revision, in that order,
-  built with ``MigrationStep.upgrade_from_script``;
+  built with ``MigrationStep.upgrade_from_script``; with no revisions it runs ``env.py`` alone,
+  which lets Alembic create its version table;
+- ``{"command": "undo", "revision": "..."}`` — the one downgrade step of that revision, built with
+  ``MigrationStep.downgrade_from_script``: every other applied revision stays as it is, so a merge
+  un-merges into its parents and a revision's ``depends_on`` stays applied;
 - ``{"command": "check"}`` — what ``alembic check`` does, on the guarded connection.
 
-``apply`` runs the product's ``env.py`` with a step function of the check's own, which
+``apply`` and ``undo`` run the product's ``env.py`` with a step function of the check's own, which
 first asks the migration connection for ``current_database()`` and, if it is not the check's
 database, raises inside the migration's transaction, so no step runs there. ``check`` runs
 ``env.py`` with a function that applies the same guard and then compares the target metadata with
 that connection through Alembic's autogenerate API. Every answer is ``{"ok": true, ...}`` or
 ``{"ok": false, "error": "...", "revision": "<id or empty>"}``: a failed ``apply`` names the
-revision whose step failed. A runner that exits or breaks the protocol raises :class:`RunnerGone`.
-If the installed Alembic has no ``MigrationStep.upgrade_from_script``, the runner answers every
+revision whose step failed. Every answer of a command that ran ``env.py`` names Alembic's version
+table as ``schema.table`` (``version_table``), as far as the migration context got. A runner that
+exits or breaks the protocol raises :class:`RunnerGone`. If the installed Alembic has no
+``MigrationStep.upgrade_from_script`` or ``downgrade_from_script``, the runner answers every
 command with an error naming the installed version and 1.19 as the version tried.
 
 Descriptor 1 is duplicated for these lines and then pointed at descriptor 2, so anything the product
@@ -235,10 +241,14 @@ class AlembicProcess:
 
     @staticmethod
     def _reply(answer: Mapping[str, Any]) -> Reply:
+        version_table = str(answer.get("version_table", ""))
         if answer.get("ok"):
-            return Reply(ok=True)
+            return Reply(ok=True, version_table=version_table)
         return Reply(
-            ok=False, error=str(answer.get("error", "")), revision=str(answer.get("revision", ""))
+            ok=False,
+            error=str(answer.get("error", "")),
+            revision=str(answer.get("revision", "")),
+            version_table=version_table,
         )
 
     def chain(self) -> Chain:
@@ -248,7 +258,16 @@ class AlembicProcess:
             raise ChainUnreadable(str(answer.get("error", "")))
         return Chain(
             revisions=tuple(
-                Revision(id=str(item["id"]), down=tuple(item["down"]), path=Path(item["path"]))
+                Revision(
+                    id=str(item["id"]),
+                    down=tuple(str(down) for down in item["down"]),
+                    path=Path(item["path"]),
+                    depends=tuple(str(depends) for depends in item.get("depends", ())),
+                    deliberate=(
+                        None if item.get("deliberate") is None else str(item["deliberate"])
+                    ),
+                    has_downgrade=bool(item.get("has_downgrade", True)),
+                )
                 for item in answer["revisions"]
             ),
             heads=tuple(str(head) for head in answer["heads"]),
@@ -260,7 +279,7 @@ class AlembicProcess:
     def undo(self, revision: str) -> Reply:
         """The one downgrade step of ``revision``, leaving every other applied revision as it is
         (a merge un-merges into its parents)."""
-        raise NotImplementedError
+        return self._reply(self._ask({"command": "undo", "revision": revision}))
 
     def check(self) -> Reply:
         """``alembic check``: the product's target metadata compared with the database, through
@@ -349,6 +368,8 @@ class _Runner:
             return self.chain()
         if name == "apply":
             return self.apply([str(revision) for revision in command.get("revisions", [])])
+        if name == "undo":
+            return self.undo(str(command.get("revision", "")))
         if name == "check":
             return self.check()
         return {"ok": False, "error": f"unknown command {name!r}"}
@@ -363,7 +384,15 @@ class _Runner:
         return {
             "ok": True,
             "revisions": [
-                {"id": r.id, "down": list(r.down), "path": str(r.path)} for r in found.revisions
+                {
+                    "id": r.id,
+                    "down": list(r.down),
+                    "path": str(r.path),
+                    "depends": list(r.depends),
+                    "deliberate": r.deliberate,
+                    "has_downgrade": r.has_downgrade,
+                }
+                for r in found.revisions
             ],
             "heads": list(found.heads),
         }
@@ -384,7 +413,15 @@ class _Runner:
                 "database."
             )
 
-    def apply(self, revisions: Sequence[str]) -> dict[str, object]:
+    def _version_table(self, context: MigrationContext) -> str:
+        """Alembic's version table as ``schema.table``; the connection's own schema when
+        ``env.py`` names none."""
+        schema = context.version_table_schema
+        if not schema and context.connection is not None:
+            schema = str(context.connection.exec_driver_sql("select current_schema()").scalar())
+        return f"{schema or 'public'}.{context.version_table}"
+
+    def _step(self, revisions: Sequence[str], *, down: bool) -> dict[str, object]:
         from alembic.runtime.environment import EnvironmentContext
         from alembic.runtime.migration import MigrationStep
 
@@ -393,23 +430,39 @@ class _Runner:
         except ChainUnreadable as error:
             return {"ok": False, "error": str(error)}
         current = [""]
+        version_table = [""]
 
         def steps(heads: object, context: MigrationContext) -> Iterator[Any]:
             self._guard(context)
+            version_table[0] = self._version_table(context)
             for revision in revisions:
                 current[0] = revision
                 found = script.get_revision(revision)
                 if found is None:
                     raise ValueError(f"revision {revision} is not in the chain")
-                yield MigrationStep.upgrade_from_script(script.revision_map, found)
+                if down:
+                    yield MigrationStep.downgrade_from_script(script.revision_map, found)
+                else:
+                    yield MigrationStep.upgrade_from_script(script.revision_map, found)
             current[0] = ""
 
         try:
             with EnvironmentContext(self.config, script, fn=steps, as_sql=False):
                 script.run_env()
         except (Exception, SystemExit) as error:
-            return {"ok": False, "error": _described(error), "revision": current[0]}
-        return {"ok": True}
+            return {
+                "ok": False,
+                "error": _described(error),
+                "revision": current[0],
+                "version_table": version_table[0],
+            }
+        return {"ok": True, "version_table": version_table[0]}
+
+    def apply(self, revisions: Sequence[str]) -> dict[str, object]:
+        return self._step(revisions, down=False)
+
+    def undo(self, revision: str) -> dict[str, object]:
+        return self._step([revision], down=True)
 
     def check(self) -> dict[str, object]:
         from alembic import autogenerate
@@ -435,8 +488,11 @@ class _Runner:
             },
         )
 
+        version_table = [""]
+
         def compare(heads: tuple[str, ...], context: MigrationContext) -> list[Any]:
             self._guard(context)
+            version_table[0] = self._version_table(context)
             if context.opts.get("target_metadata") is None:
                 raise NoTargetMetadata(
                     "env.py gives no target_metadata, so there is nothing to compare the schema "
@@ -460,14 +516,15 @@ class _Runner:
             for operations in revision_context.generated_revisions[-1].upgrade_ops_list:
                 differences.extend(operations.as_diffs())
         except (Exception, SystemExit) as error:
-            return {"ok": False, "error": _described(error)}
+            return {"ok": False, "error": _described(error), "version_table": version_table[0]}
         if differences:
             return {
                 "ok": False,
                 "error": "the models differ from the migrated schema; Alembic would add these "
                 f"operations: {differences}",
+                "version_table": version_table[0],
             }
-        return {"ok": True}
+        return {"ok": True, "version_table": version_table[0]}
 
 
 def _described(error: BaseException) -> str:
@@ -482,11 +539,16 @@ def _missing_step_api() -> str:
         from alembic.runtime.migration import MigrationStep
     except ImportError as error:
         return f"Alembic cannot be imported: {error}"
-    if hasattr(MigrationStep, "upgrade_from_script"):
+    missing = [
+        name
+        for name in ("upgrade_from_script", "downgrade_from_script")
+        if not hasattr(MigrationStep, name)
+    ]
+    if not missing:
         return ""
     return (
-        f"the installed Alembic {alembic.__version__} has no MigrationStep.upgrade_from_script; "
-        f"the migration check was tried on Alembic {TRIED_ALEMBIC}"
+        f"the installed Alembic {alembic.__version__} has no MigrationStep."
+        f"{' or '.join(missing)}; the migration check was tried on Alembic {TRIED_ALEMBIC}"
     )
 
 

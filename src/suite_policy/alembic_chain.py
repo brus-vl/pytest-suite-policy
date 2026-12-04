@@ -10,6 +10,7 @@ runner process (``alembic_runner``), never in the test process.
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,7 +64,26 @@ def deliberate_reason(source: str) -> str | None:
     annotated assignment of a non-empty string literal. ``None`` otherwise; one inside a function, a
     class or a conditional block does not count. Two module-level assignments raise
     ``ChainUnreadable``."""
-    raise NotImplementedError
+    found: list[ast.expr | None] = []
+    for statement in ast.parse(source).body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == DELIBERATE_MARK for target in targets):
+            found.append(statement.value)
+    if len(found) > 1:
+        raise ChainUnreadable(
+            f"{DELIBERATE_MARK} is assigned {len(found)} times at module level; declare it once"
+        )
+    if not found:
+        return None
+    (value,) = found
+    if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value:
+        return value.value
+    return None
 
 
 def alembic_config(config_path: Path, root: Path) -> Config:
@@ -98,13 +118,32 @@ def chain_of(script: ScriptDirectory) -> Chain:
         heads = tuple(script.get_heads())
     except Exception as error:
         raise ChainUnreadable(_described(error)) from error
-    revisions = {
-        found.revision: Revision(
-            id=found.revision, down=_ids(found.down_revision), path=Path(found.path)
+    revisions: dict[str, Revision] = {}
+    for found in walked:
+        path = Path(found.path)
+        try:
+            deliberate = deliberate_reason(path.read_text(encoding="utf-8"))
+            depends = tuple(_resolved(script, name) for name in _ids(found.dependencies))
+        except Exception as error:
+            why = str(error) if isinstance(error, ChainUnreadable) else _described(error)
+            raise ChainUnreadable(f"{path}: {why}") from error
+        revisions[found.revision] = Revision(
+            id=found.revision,
+            down=_ids(found.down_revision),
+            path=path,
+            depends=depends,
+            deliberate=deliberate,
+            has_downgrade=callable(getattr(found.module, "downgrade", None)),
         )
-        for found in walked
-    }
     return Chain(revisions=_ordered(revisions), heads=heads)
+
+
+def _resolved(script: ScriptDirectory, name: str) -> str:
+    """The revision id a ``depends_on`` entry names (an id, a partial id or a branch label)."""
+    found = script.get_revision(name)
+    if found is None:
+        raise ValueError(f"depends_on names {name}, which is not a revision of the chain")
+    return found.revision
 
 
 def read_chain(config_path: Path, root: Path) -> Chain:
@@ -130,7 +169,8 @@ def _ids(value: str | Sequence[str] | None) -> tuple[str, ...]:
 
 
 def _ordered(revisions: dict[str, Revision]) -> tuple[Revision, ...]:
-    """Every revision after the revisions it comes down from, otherwise in Alembic's walk order."""
+    """Every revision after the revisions it comes down from and depends on, otherwise in
+    Alembic's walk order."""
     placed: set[str] = set()
     ordered: list[Revision] = []
     waiting = list(revisions)
@@ -140,7 +180,8 @@ def _ordered(revisions: dict[str, Revision]) -> tuple[Revision, ...]:
                 candidate
                 for candidate in waiting
                 if all(
-                    down in placed or down not in revisions for down in revisions[candidate].down
+                    earlier in placed or earlier not in revisions
+                    for earlier in (*revisions[candidate].down, *revisions[candidate].depends)
                 )
             ),
             waiting[0],

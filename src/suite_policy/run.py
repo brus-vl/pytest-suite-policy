@@ -56,6 +56,9 @@ class RunState:
     stats: dict[str, KindStats] = field(default_factory=lambda: defaultdict(KindStats))
     overruns: list[tuple[str, float, float]] = field(default_factory=list)
     skipped_required: list[tuple[str, str]] = field(default_factory=list)
+    # The migration check's report lines, gathered from the call reports of its tests.
+    migration_deviations: list[str] = field(default_factory=list)
+    migration_summary: list[str] = field(default_factory=list)
 
 
 def settings_of(config: pytest.Config) -> Settings:

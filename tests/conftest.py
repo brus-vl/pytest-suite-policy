@@ -69,3 +69,22 @@ def with_base(
     monkeypatch.setenv("TEST_DATABASE_URL", BASE)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     return suite
+
+
+@pytest.fixture
+def without_database(suite: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+    """An inner suite that is given no test database: neither of the default variables is set."""
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    return suite
+
+
+@pytest.fixture
+def with_urls(with_base: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+    """A test database named by both variables a product may read: the suite's and its own.
+
+    ``DATABASE_URL`` is what a product's ``env.py`` and settings usually read, so a developer's
+    shell holds one (here a database that is not there, which the suite must never touch).
+    """
+    monkeypatch.setenv("DATABASE_URL", "postgresql:///developer_database")
+    return with_base

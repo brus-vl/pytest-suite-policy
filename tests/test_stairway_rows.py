@@ -452,7 +452,14 @@ BOTH_TABLES = _created(
     },
     file="0001_both.py",
 )
-NOTE_ON_CODES = column_rev("0002", ("0001",), "codes", "note", "text", file="0002_note.py")
+# A change that drops no data and whose downgrade refuses nothing: the rows its fill puts in stay.
+INDEX_ON_CODES = Rev(
+    "0002",
+    ("0001",),
+    upgrade=sql("create index codes_code_idx on codes (code)"),
+    downgrade=sql("drop index codes_code_idx"),
+    file="0002_index.py",
+)
 CODES_FROM_THE_HOOK = hook_conftest(
     """
     if table == "public.codes":
@@ -469,7 +476,7 @@ def test_the_hook_is_asked_for_every_table_and_what_it_gives_fills_the_table_eac
     filled again; ``serial`` makes each answer new."""
     project = stairway_suite(
         with_urls,
-        (BOTH_TABLES, NOTE_ON_CODES, probe_rev("0003", ("0002",), "codes")),
+        (BOTH_TABLES, INDEX_ON_CODES, probe_rev("0003", ("0002",), "codes")),
         conftest=CODES_FROM_THE_HOOK,
     )
 

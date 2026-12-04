@@ -296,7 +296,9 @@ For each revision, with `P` the schema before it:
    nullable key pointing at its own table is left NULL; a one-to-one key takes a referenced row nothing points at
    yet, and a new one is put into the referenced table when there is none. A partitioned table is filled through
    its parent; Alembic's version table, wherever `env.py` puts it, gets nothing. Values come from one counter, so
-   they never repeat in one walk, except booleans and enum values, which take the first value of their type. A
+   they do not repeat in one walk while their type has room: booleans and enum values take the first value of
+   their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
+   so a unique column of such a type gets its values from the hook. A
    table that cannot be filled fails here, naming it with the database's error; a cycle of keys that may not be
    null names the tables of the cycle.
 3. **`downgrade`** — the revision alone is undone (a merge un-merges into its parents; what it names in
@@ -306,6 +308,7 @@ For each revision, with `P` the schema before it:
    objects owned by an extension and system schemas are not compared. And it must not drop a table or column
    holding data the check put in: one that existed before the revision counts everything it held, one the revision
    created counts only what was added after its upgrade, so rows the revision seeded are its own to remove. A
+   partition counts on its own; a stored generated column holds nothing the check put in. A
    table or column dropped and created again counts as dropped; one renamed does not. A downgrade that raises,
    having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill and
    tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
@@ -319,12 +322,13 @@ A revision whose downgrade drops data on purpose declares it with a module-level
 file without importing it:
 
 ```python
-DESTRUCTIVE_DOWNGRADE = "the import log is rebuilt from the bank's statements"
+DESTRUCTIVE_DOWNGRADE = "the audit trail before this revision is archived elsewhere"
 ```
 
 The walk then passes the drop, and the report prints a deviation with the revision, what it dropped and the
 reason, or says it dropped nothing. An empty string, or an assignment inside a function, a class or a condition,
-declares nothing; two module-level assignments fail `setup`.
+declares nothing; two module-level assignments fail `setup`. A revision shipped without its source declares it as
+the module's attribute.
 
 Revisions released before downgrades were required are listed in `suite_migration_forward_only`: each is upgraded
 with rows present and filled, never downgraded or upgraded again, and printed as a deviation. The list may hold
@@ -459,7 +463,8 @@ start when one is not local; the report lists them, or says none were declared.
 (`schema.table`) after `revision`. Asked once per table per fill, before the generator; the first answer wins.
 `None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
 the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
-never gives twice, to build unique values from. An empty list, or rows the database refuses, fail step `rows`.
+never gives twice, to build unique values from. An empty list, rows that are not mappings, a column the table does
+not have, an exception the hook raises, or rows the database refuses fail step `rows`, naming the table.
 
 `pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
 singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.

@@ -11,6 +11,7 @@ runner process (``alembic_runner``), never in the test process.
 from __future__ import annotations
 
 import ast
+import tokenize
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +56,7 @@ DELIBERATE_MARK = "DESTRUCTIVE_DOWNGRADE"
 """A revision declares that its downgrade drops data on purpose with a module-level string constant
 of this name, read from the file's source with ``ast`` rather than taken from the imported module::
 
-    DESTRUCTIVE_DOWNGRADE = "the import log is rebuilt from the bank's statements"
+    DESTRUCTIVE_DOWNGRADE = "the audit trail before this revision is archived elsewhere"
 """
 
 
@@ -122,7 +123,7 @@ def chain_of(script: ScriptDirectory) -> Chain:
     for found in walked:
         path = Path(found.path)
         try:
-            deliberate = deliberate_reason(path.read_text(encoding="utf-8"))
+            deliberate = _declared(path, found.module)
             depends = tuple(_resolved(script, name) for name in _ids(found.dependencies))
         except Exception as error:
             why = str(error) if isinstance(error, ChainUnreadable) else _described(error)
@@ -136,6 +137,16 @@ def chain_of(script: ScriptDirectory) -> Chain:
             has_downgrade=callable(getattr(found.module, "downgrade", None)),
         )
     return Chain(revisions=_ordered(revisions), heads=heads)
+
+
+def _declared(path: Path, module: object) -> str | None:
+    """The revision's ``DESTRUCTIVE_DOWNGRADE`` reason, read from its source in the encoding the
+    source declares; for a revision shipped without source, the module's own value."""
+    if path.suffix != ".py":
+        value = getattr(module, DELIBERATE_MARK, None)
+        return value if isinstance(value, str) and value else None
+    with tokenize.open(path) as source:
+        return deliberate_reason(source.read())
 
 
 def _resolved(script: ScriptDirectory, name: str) -> str:

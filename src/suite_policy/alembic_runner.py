@@ -414,11 +414,19 @@ class _Runner:
             )
 
     def _version_table(self, context: MigrationContext) -> str:
-        """Alembic's version table as ``schema.table``; the connection's own schema when
-        ``env.py`` names none."""
+        """Alembic's version table as ``schema.table``. When ``env.py`` names no schema, the one
+        the connection's search path finds the table in, as Alembic's unqualified name does; the
+        connection's own schema while the table does not exist yet."""
         schema = context.version_table_schema
         if not schema and context.connection is not None:
-            schema = str(context.connection.exec_driver_sql("select current_schema()").scalar())
+            name = context.version_table.replace("'", "''")
+            schema = str(
+                context.connection.exec_driver_sql(
+                    "select coalesce((select n.nspname from pg_class c join pg_namespace n "
+                    "on n.oid = c.relnamespace "
+                    f"where c.oid = to_regclass(quote_ident('{name}'))), current_schema())"
+                ).scalar()
+            )
         return f"{schema or 'public'}.{context.version_table}"
 
     def _step(self, revisions: Sequence[str], *, down: bool) -> dict[str, object]:

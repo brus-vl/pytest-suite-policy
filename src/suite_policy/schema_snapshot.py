@@ -15,7 +15,8 @@ Not compared: column order, sequence positions, objects owned by extensions, sys
 snapshots are equal exactly when the schemas are, and their difference is a list of lines a person
 can read.
 
-Holdings say how much data the tables hold: rows per table and non-null values per column. Contents
+Holdings say how much data the tables hold: rows per table and partition, and non-null values per
+column other than stored generated ones. Contents
 are each table's row count and the md5 of the sorted md5 digests of its rows' text. Both are read
 in the same process under the same session settings, so two reads compare.
 
@@ -27,7 +28,7 @@ transaction, and closes the connection before Alembic runs again.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -44,11 +45,17 @@ class Holdings:
     """Rows per table and non-null values per column, keyed ``schema.table`` and
     ``schema.table.column``; and each one's identity in the catalogue (a table's ``oid``, a
     column's table ``oid`` and ``attnum``), which changes when the object is dropped and created
-    again."""
+    again.
+
+    A partition is held twice: in the count of the table it belongs to, and on its own (its rows
+    and its identity, not its columns), so a dropped partition is seen. ``parents`` maps each
+    partition to the table it is a partition of. A stored generated column is not held: the
+    database, not the check, puts its values in."""
 
     rows: Mapping[str, int]
     values: Mapping[str, int]
     identity: Mapping[str, str]
+    parents: Mapping[str, str] = field(default_factory=dict)
 
 
 def read_schema(connection: Connection, version_table: str) -> dict[str, str]:
@@ -117,7 +124,17 @@ def read_holdings(connection: Connection, version_table: str) -> Holdings:
             column = f"{table}.{name}"
             values[column] = int(str(count))
             identity[column] = f"{oid}.{number}"
-    return Holdings(rows=rows, values=values, identity=identity)
+    parents: dict[str, str] = {}
+    for partition, relation, parent in connection.execute(_PARTITIONS).fetchall():
+        name = str(partition)
+        if name == version_table:
+            continue
+        found = connection.execute(f"select count(*) from {_quoted(name)}").fetchone()
+        assert found is not None
+        rows[name] = int(str(found[0]))
+        identity[name] = str(relation)
+        parents[name] = str(parent)
+    return Holdings(rows=rows, values=values, identity=identity, parents=parents)
 
 
 def read_contents(connection: Connection, version_table: str) -> dict[str, tuple[int, str]]:
@@ -159,6 +176,8 @@ def lost_data(
         if not _gone(f"{_TABLE}{table}", table, after, held, remaining):
             continue
         gone_tables.add(table)
+        if _an_ancestor_gone(table, after, held, remaining):
+            continue
         count = _beyond(table, previous, f"{_TABLE}{table}", held.rows, seeded.rows)
         if count:
             lost.append(f"table {table} ({count} rows)")
@@ -184,6 +203,16 @@ def _gone(key: str, name: str, after: Snapshot, held: Holdings, remaining: Holdi
     if was is None:
         return key not in after
     return was not in remaining.identity.values()
+
+
+def _an_ancestor_gone(table: str, after: Snapshot, held: Holdings, remaining: Holdings) -> bool:
+    """``table`` is a partition of a table that is gone too, whose count already holds its rows."""
+    parent = held.parents.get(table)
+    while parent is not None:
+        if _gone(f"{_TABLE}{parent}", parent, after, held, remaining):
+            return True
+        parent = held.parents.get(parent)
+    return False
 
 
 def _beyond(
@@ -350,14 +379,29 @@ _TABLES_WITH_COLUMNS = f"""
     select n.nspname || '.' || c.relname, c.oid::bigint,
         coalesce(
             (select array_agg(a.attname::text order by a.attnum) from pg_attribute a
-                where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped),
+                where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+                    and a.attgenerated = ''),
             '{{}}'),
         coalesce(
             (select array_agg(a.attnum::integer order by a.attnum) from pg_attribute a
-                where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped),
+                where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+                    and a.attgenerated = ''),
             '{{}}')
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where c.relkind in ('r', 'p') and not c.relispartition and {_OWN_NAMESPACE}
+        and {_not_extension_member("pg_class", "c.oid")}
+    order by 1
+"""
+
+
+_PARTITIONS = f"""
+    select n.nspname || '.' || c.relname, c.oid::bigint, pn.nspname || '.' || p.relname
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    join pg_inherits i on i.inhrelid = c.oid
+    join pg_class p on p.oid = i.inhparent
+    join pg_namespace pn on pn.oid = p.relnamespace
+    where c.relkind in ('r', 'p') and c.relispartition and {_OWN_NAMESPACE}
         and {_not_extension_member("pg_class", "c.oid")}
     order by 1
 """
@@ -367,7 +411,7 @@ def _tables_with_columns(
     connection: Connection, version_table: str
 ) -> Iterable[tuple[str, int, list[tuple[str, int]]]]:
     """Every table but partitions and the version table, with its ``oid`` and its columns
-    (name and ``attnum``)."""
+    (name and ``attnum``) other than stored generated ones."""
     for table, oid, names, numbers in connection.execute(_TABLES_WITH_COLUMNS).fetchall():
         if str(table) == version_table:
             continue

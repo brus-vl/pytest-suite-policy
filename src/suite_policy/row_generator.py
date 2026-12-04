@@ -9,7 +9,9 @@ except identity columns, generated columns and columns whose default draws from 
 the database fills so that the sequence advances. A foreign key takes the key of a row already in
 the referenced table, so tables are filled in the order their keys point; a nullable key pointing at
 its own table is left NULL. A partitioned table is filled through its parent. Values come from one
-counter, so they never repeat in one walk; ``serial`` comes from the same counter.
+counter, so they do not repeat in one walk while the type has room for them (a boolean or an enum
+does not; a time, a narrow number, a short string, a bit string, a network address and a smallint
+wrap round); ``serial`` comes from the same counter and never repeats.
 
 A row the hook gives overrides the generated values of the columns it names; the columns it leaves
 out are generated as usual. A table neither the generator nor the hook can fill is never skipped: it
@@ -30,6 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from suite_policy.hang import TestHung
 from suite_policy.schema_snapshot import changed_tables, tables_of
 
 if TYPE_CHECKING:
@@ -168,6 +171,8 @@ class RowGenerator:
         serial = next(self._counter)
         try:
             answer = self._rows_for(revision, table, serial)
+        except TestHung:
+            raise
         except Exception as error:
             raise CannotFill(
                 table, f"the hook {HOOK} raised {type(error).__name__}: {error}"
@@ -550,7 +555,7 @@ def _generated(kind: _ValueType, number: int) -> str:
     if name == "bool":
         return "false"
     if name == "int2":
-        return str(10_000 + number)
+        return str(10_000 + number % 22_768)
     if name in ("int4", "int8", "oid"):
         return str(1_000_000 + number)
     if name == "numeric":

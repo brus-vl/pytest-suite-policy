@@ -404,6 +404,7 @@ class _Walk:
         the check put in."""
         from suite_policy.schema_snapshot import lost_data, schema_differences
 
+        tried = ["as it was"]
         for attempt in (1, 2, 3):
             before, held, contents = self._read(schema=True, holdings=True, contents=True)
             try:
@@ -428,15 +429,14 @@ class _Walk:
                     )
                 self.refusals += 1
                 if attempt == 1:
-                    self._remove(revision, inserted)
+                    tried.append(self._remove(revision, inserted))
                 elif attempt == 2:
-                    self._empty(revision, previous)
+                    tried.append(self._empty(revision, previous))
                 else:
                     self._stop(
                         "downgrade",
-                        "the downgrade raised as it was, again with the rows of the check's last "
-                        "fill removed, and again with the revision's tables emptied:\n"
-                        + reply.error,
+                        f"the downgrade raised {tried[0]}, again {tried[1]}, "
+                        f"and again {tried[2]}:\n" + reply.error,
                         revision,
                     )
                 continue
@@ -469,7 +469,8 @@ class _Walk:
                 )
             return
 
-    def _remove(self, revision: Revision, inserted: list[Inserted]) -> None:
+    def _remove(self, revision: Revision, inserted: list[Inserted]) -> str:
+        """Remove the rows of the check's last fill; say what the next attempt runs with."""
         import psycopg
 
         from suite_policy.row_generator import RowsMoved, delete_inserted
@@ -490,8 +491,13 @@ class _Walk:
                 f"{tables} failed: {problem}",
                 revision,
             )
+        count = sum(len(entry.rows) for entry in inserted)
+        if not count:
+            return "with nothing to remove, since the check's last fill put in no rows"
+        return f"with the {count} rows of the check's last fill removed from {tables}"
 
-    def _empty(self, revision: Revision, previous: Snapshot) -> None:
+    def _empty(self, revision: Revision, previous: Snapshot) -> str:
+        """Empty the tables the revision created or changed; say what the next attempt runs with."""
         import psycopg
 
         from suite_policy.row_generator import empty_tables
@@ -511,8 +517,10 @@ class _Walk:
                 f"({', '.join(tables) or 'none'}) failed: {error}",
                 revision,
             )
-        if emptied:
-            self.emptied.append((revision.id, emptied))
+        if not emptied:
+            return "with nothing to empty, since the revision created or changed no table"
+        self.emptied.append((revision.id, emptied))
+        return f"with {', '.join(emptied)} emptied"
 
     def _fill(self, revision: Revision, previous: Snapshot, current: Snapshot) -> list[Inserted]:
         from suite_policy.row_generator import CannotFill

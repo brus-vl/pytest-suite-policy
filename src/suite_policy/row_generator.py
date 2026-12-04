@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -131,11 +131,15 @@ class RowGenerator:
         connection: Connection,
         previous: Snapshot,
         current: Snapshot,
+        renewed: Collection[str] = (),
     ) -> list[str]:
-        """The tables created or changed between ``previous`` and ``current`` and every empty
-        table, never the version table or a partition, in the order their foreign keys point."""
+        """The tables created or changed between ``previous`` and ``current``, the ``renewed``
+        ones (created again under a name ``previous`` already had) and every empty table, never
+        the version table or a partition, in the order their foreign keys point."""
         roots = _roots(connection)
-        changed = {roots.get(table, table) for table in changed_tables(previous, current)}
+        changed = {
+            roots.get(table, table) for table in [*changed_tables(previous, current), *renewed]
+        }
         chosen = [
             table
             for table in tables_of(current)

@@ -289,7 +289,8 @@ For each revision, with `P` the schema before it:
 
 1. **`upgrade`** — the revision is upgraded to with rows in every table. An upgrade that fails only because rows
    are present (a `NOT NULL` column without a default, say) fails here with the database's error.
-2. **`rows`** — every table the revision created or changed (any column, constraint, index or trigger) and every
+2. **`rows`** — every table the revision created (a new name, or a table built anew under an old one) or changed
+   (any column, constraint, index or trigger) and every
    empty table gets one row. Tables are filled in the order their foreign keys point, in one transaction with
    constraints deferred. Every column gets a value of its type — nullable ones too, so a dropped column is seen to
    have held data — except identity columns, generated columns and columns whose default draws from a sequence. A
@@ -307,11 +308,12 @@ For each revision, with `P` the schema before it:
    sequences, views, functions, triggers and the rows of the version table; column order, sequence positions,
    objects owned by an extension and system schemas are not compared. And it must not drop a table or column
    holding data the check put in: one that existed before the revision counts everything it held, one the revision
-   created counts only what was added after its upgrade, so rows the revision seeded are its own to remove. A
-   table counts the rows that lie in it: a partitioned table holds none of its own, so dropping one counts each of
-   its partitions dropped with it, and a partition detached and kept lost nothing. A stored generated column holds
-   nothing the check put in. A
-   table or column dropped and created again counts as dropped; one renamed does not. A downgrade that raises,
+   created counts only what was added after its upgrade, so rows the revision seeded are its own to remove. Which
+   is which is judged by the object's identity in the catalogue, not its name. Every table counts the rows and
+   values that lie in it: a partitioned table holds none of its own, so dropping it, or a column of it, counts each
+   partition with it, and a partition detached and kept, or attached back, lost nothing. A stored generated column
+   holds nothing the check put in. A table or column dropped and created again counts as dropped; one renamed does
+   not. A downgrade that raises,
    having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill and
    tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
    One that raises after changing something, or still raises on emptied tables, fails. A revision with no
@@ -506,7 +508,7 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
 - The stairway cannot decide whether a downgrade should delete, keep or restore rows, so a downgrade that deletes
   or rewrites rows without dropping a table or column, and a data-only revision whose downgrade does not undo its
   data, are not held. Data an upgrade moved into a table or column it created counts as the revision's own: a
-  downgrade that drops such moved data without copying it back is not seen.
+  downgrade that drops such moved data without copying it back is seen only through the check's own row in it.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in

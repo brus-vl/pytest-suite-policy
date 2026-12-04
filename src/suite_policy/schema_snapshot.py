@@ -15,8 +15,9 @@ Not compared: column order, sequence positions, objects owned by extensions, sys
 snapshots are equal exactly when the schemas are, and their difference is a list of lines a person
 can read.
 
-Holdings say how much data the tables hold: rows per table and partition, both with its
-descendants and on its own, and non-null values per column other than stored generated ones.
+Holdings say how much data the tables hold: every physical table alike (partitions and inheriting
+tables included), by the rows and the non-null values that lie in it, its columns other than stored
+generated ones; rows also with the table's descendants.
 Contents
 are each table's row count and the md5 of the sorted md5 digests of its rows' text. Both are read
 in the same process under the same session settings, so two reads compare.
@@ -51,10 +52,11 @@ class Holdings:
     column's table ``oid`` and ``attnum``), which changes when the object is dropped and created
     again.
 
-    ``rows`` counts a table with its partitions and inheriting tables; ``own`` counts only the
-    rows that physically lie in the table itself (none for a partitioned table). Partitions are
-    held too, by rows, own rows and identity, not by columns. A stored generated column is not
-    held: the database, not the check, puts its values in."""
+    Every physical table is held alike — a plain table, a partitioned table, a partition, a table
+    inheriting from another — by its identity, its columns' identities, the rows that lie in it
+    (``own``) and the non-null values that lie in it (``values``); a partitioned table holds none of
+    its own. ``rows`` also counts a table with its partitions and inheriting tables. A stored
+    generated column is not held: the database, not the check, puts its values in."""
 
     rows: Mapping[str, int]
     values: Mapping[str, int]
@@ -117,11 +119,12 @@ def read_holdings(connection: Connection, version_table: str) -> Holdings:
     own: dict[str, int] = {}
     values: dict[str, int] = {}
     identity: dict[str, str] = {}
-    for table, oid, columns in _tables_with_columns(connection, version_table):
+    for table, oid, columns in _tables_with_columns(connection, version_table, partitions=True):
         identity[table] = str(oid)
         counted = "".join(f", count({_identifier(name)})" for name, _ in columns)
         found = connection.execute(
-            f"select count(*), ({_OWN_ROWS}{_quoted(table)}){counted} from {_quoted(table)}"
+            f"select (select count(*) from {_quoted(table)}), count(*){counted} "
+            f"from only {_quoted(table)}"
         ).fetchone()
         assert found is not None
         rows[table] = int(str(found[0]))
@@ -130,17 +133,6 @@ def read_holdings(connection: Connection, version_table: str) -> Holdings:
             column = f"{table}.{name}"
             values[column] = int(str(count))
             identity[column] = f"{oid}.{number}"
-    for partition, relation in connection.execute(_PARTITIONS).fetchall():
-        name = str(partition)
-        if name == version_table:
-            continue
-        found = connection.execute(
-            f"select count(*), ({_OWN_ROWS}{_quoted(name)}) from {_quoted(name)}"
-        ).fetchone()
-        assert found is not None
-        rows[name] = int(str(found[0]))
-        own[name] = int(str(found[1]))
-        identity[name] = str(relation)
     return Holdings(rows=rows, values=values, identity=identity, own=own)
 
 
@@ -179,9 +171,10 @@ def lost_data(
     before when its identity is among ``existed``'s, so a table or column the revision renamed still
     counts everything; without it, when ``previous`` has its name.
 
-    A table counts the rows that physically lie in it (``own``): a partitioned table holds none of
-    its own, so dropping one is charged to each of its partitions that is gone, and a partition
-    detached and kept loses nothing.
+    A table counts the rows that physically lie in it (``own``), and a column the values that lie
+    in it: a partitioned table holds none of its own, so dropping one, or a column of one, is
+    charged to each of its partitions that is gone with it, and a partition detached and kept, or
+    attached back, loses nothing.
     Lines read ``table public.users (1 rows)`` and ``column public.users.nickname (1 values)``.
     """
     earlier = None if existed is None else set(existed.identity.values())
@@ -400,33 +393,24 @@ _TABLES_WITH_COLUMNS = f"""
             (select array_agg(a.attnum::integer order by a.attnum) from pg_attribute a
                 where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
                     and a.attgenerated = ''),
-            '{{}}')
+            '{{}}'),
+        c.relispartition
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where c.relkind in ('r', 'p') and not c.relispartition and {_OWN_NAMESPACE}
-        and {_not_extension_member("pg_class", "c.oid")}
-    order by 1
-"""
-
-
-_OWN_ROWS = "select count(*) from only "
-
-_PARTITIONS = f"""
-    select n.nspname || '.' || c.relname, c.oid::bigint
-    from pg_class c
-    join pg_namespace n on n.oid = c.relnamespace
-    where c.relkind in ('r', 'p') and c.relispartition and {_OWN_NAMESPACE}
+    where c.relkind in ('r', 'p') and {_OWN_NAMESPACE}
         and {_not_extension_member("pg_class", "c.oid")}
     order by 1
 """
 
 
 def _tables_with_columns(
-    connection: Connection, version_table: str
+    connection: Connection, version_table: str, *, partitions: bool = False
 ) -> Iterable[tuple[str, int, list[tuple[str, int]]]]:
-    """Every table but partitions and the version table, with its ``oid`` and its columns
-    (name and ``attnum``) other than stored generated ones."""
-    for table, oid, names, numbers in connection.execute(_TABLES_WITH_COLUMNS).fetchall():
-        if str(table) == version_table:
+    """Every table but the version table, and but partitions unless ``partitions``, with its
+    ``oid`` and its columns (name and ``attnum``) other than stored generated ones."""
+    for table, oid, names, numbers, partition in connection.execute(
+        _TABLES_WITH_COLUMNS
+    ).fetchall():
+        if str(table) == version_table or (partition and not partitions):
             continue
         assert isinstance(names, list)
         assert isinstance(numbers, list)

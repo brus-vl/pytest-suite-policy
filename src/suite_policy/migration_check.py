@@ -371,7 +371,7 @@ class _Walk:
             self._stop("upgrade", reply.error, revision)
         upgraded, seeded = self._read_schema_and_holdings()
         self.step = "rows"
-        inserted = self._fill(revision, previous, upgraded)
+        inserted = self._fill(revision, previous, upgraded, _renewed(existed, seeded))
         if revision.id in self.forward_only:
             self.deviations.append(
                 f"DEVIATION: stairway: revision {revision.id} is listed in {FORWARD_ONLY}, so it "
@@ -537,13 +537,19 @@ class _Walk:
         self.emptied.append((revision.id, emptied))
         return f"with {', '.join(emptied)} emptied"
 
-    def _fill(self, revision: Revision, previous: Snapshot, current: Snapshot) -> list[Inserted]:
+    def _fill(
+        self,
+        revision: Revision,
+        previous: Snapshot,
+        current: Snapshot,
+        renewed: Sequence[str] = (),
+    ) -> list[Inserted]:
         from suite_policy.row_generator import CannotFill
 
         assert self.generator is not None
         try:
             with self._connect() as connection:
-                tables = self.generator.tables_to_fill(connection, previous, current)
+                tables = self.generator.tables_to_fill(connection, previous, current, renewed)
                 return self.generator.fill(connection, revision.id, tables)
         except CannotFill as error:
             self._stop("rows", f"cannot put a row into {error.table}: {error.reason}", revision)
@@ -670,6 +676,13 @@ class _Walk:
 
 
 DEFAULT_VERSION_TABLE = "public.alembic_version"
+
+
+def _renewed(existed: Holdings, upgraded: Holdings) -> list[str]:
+    """The tables whose identity the upgrade gave them anew, whatever their names: the revision
+    created them, so they get the check's rows as tables it created by name do."""
+    earlier = set(existed.identity.values())
+    return [table for table in upgraded.own if upgraded.identity[table] not in earlier]
 
 
 def _differences(expected: Snapshot, actual: Snapshot) -> str:

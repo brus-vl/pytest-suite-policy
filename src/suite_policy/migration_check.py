@@ -365,7 +365,7 @@ class _Walk:
 
     def _turn(self, revision: Revision) -> None:
         self.step = "upgrade"
-        previous = self._read_schema()
+        previous, existed = self._read_schema_and_holdings()
         reply = self._apply(revision)
         if not reply.ok:
             self._stop("upgrade", reply.error, revision)
@@ -387,7 +387,7 @@ class _Walk:
                 f"{FORWARD_ONLY}",
                 revision,
             )
-        self._downgrade(revision, previous, seeded, inserted)
+        self._downgrade(revision, previous, existed, seeded, inserted)
         self.step = "re-upgrade"
         reply = self._apply(revision)
         if not reply.ok:
@@ -407,6 +407,7 @@ class _Walk:
         self,
         revision: Revision,
         previous: Snapshot,
+        existed: Holdings,
         seeded: Holdings,
         inserted: list[Inserted],
     ) -> None:
@@ -460,7 +461,9 @@ class _Walk:
                     "the schema after the downgrade differs from the schema before the "
                     "revision:\n" + differences
                 )
-            lost = lost_data(previous, before.schema, after, before.holdings, seeded, remaining)
+            lost = lost_data(
+                previous, before.schema, after, before.holdings, seeded, remaining, existed
+            )
             if lost and revision.deliberate is None:
                 problems.append(
                     "the downgrade dropped data the check put in: "

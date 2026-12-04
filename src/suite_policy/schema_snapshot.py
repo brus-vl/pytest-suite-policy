@@ -165,6 +165,7 @@ def lost_data(
     held: Holdings,
     seeded: Holdings,
     remaining: Holdings,
+    existed: Holdings | None = None,
 ) -> list[str]:
     """The tables and columns present in ``before`` whose identity in ``held`` is in none of
     ``remaining``'s objects — dropped, or dropped and created again — and that held data. A table
@@ -174,20 +175,24 @@ def lost_data(
     revision created. ``held`` is what the objects held right before the downgrade; ``seeded`` is
     what they held right after the upgrade, before the check put its rows in. An object the revision
     created counts only what it held beyond ``seeded``; one that existed before counts everything in
-    ``held``.
+    ``held``. ``existed`` is what the database held before the upgrade: given, an object existed
+    before when its identity is among ``existed``'s, so a table or column the revision renamed still
+    counts everything; without it, when ``previous`` has its name.
 
     A table counts the rows that physically lie in it (``own``): a partitioned table holds none of
     its own, so dropping one is charged to each of its partitions that is gone, and a partition
     detached and kept loses nothing.
     Lines read ``table public.users (1 rows)`` and ``column public.users.nickname (1 values)``.
     """
+    earlier = None if existed is None else set(existed.identity.values())
     lost: list[str] = []
     gone_tables: set[str] = set()
     for table in tables_of(before):
         if not _gone(f"{_TABLE}{table}", table, after, held, remaining):
             continue
         gone_tables.add(table)
-        count = _beyond(table, previous, f"{_TABLE}{table}", held.own, seeded.own)
+        new = _created(table, f"{_TABLE}{table}", previous, held, earlier)
+        count = _beyond(table, new, held.own, seeded.own)
         if count:
             lost.append(f"table {table} ({count} rows)")
     for key in before:
@@ -197,7 +202,8 @@ def lost_data(
         table = column.rpartition(".")[0]
         if table in gone_tables or not _gone(key, column, after, held, remaining):
             continue
-        count = _beyond(column, previous, key, held.values, seeded.values)
+        new = _created(column, key, previous, held, earlier)
+        count = _beyond(column, new, held.values, seeded.values)
         if count:
             lost.append(f"column {column} ({count} values)")
     return lost
@@ -214,11 +220,20 @@ def _gone(key: str, name: str, after: Snapshot, held: Holdings, remaining: Holdi
     return was not in remaining.identity.values()
 
 
-def _beyond(
-    name: str, previous: Snapshot, key: str, held: Mapping[str, int], seeded: Mapping[str, int]
-) -> int:
+def _created(
+    name: str, key: str, previous: Snapshot, held: Holdings, earlier: set[str] | None
+) -> bool:
+    """The revision created the object ``held`` knows as ``name``: its identity is not among the
+    ``earlier`` ones, or, without them or an identity, ``previous`` lacks its name."""
+    was = held.identity.get(name)
+    if earlier is None or was is None:
+        return key not in previous
+    return was not in earlier
+
+
+def _beyond(name: str, created: bool, held: Mapping[str, int], seeded: Mapping[str, int]) -> int:
     count = held.get(name, 0)
-    if key in previous:
+    if not created:
         return count
     return max(0, count - seeded.get(name, 0))
 

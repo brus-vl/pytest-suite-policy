@@ -617,6 +617,143 @@ def test_a_table_rebuilt_by_copy_and_swap_gets_the_checks_row_so_its_lossy_downg
     assert re.search(r"public\.widgets\s*\(1 rows\)", text), text
 
 
+# --- 21: a table the revision built anew is emptied on the second refusal, like a created one ----
+
+KEPT_WIDGETS = Rev(
+    "0001",
+    upgrade=sql("create table widgets (id integer primary key, name text not null)"),
+    downgrade=sql("drop table widgets"),
+    header='DESTRUCTIVE_DOWNGRADE = "the widgets of this test are not kept"',
+    file="0001_widgets.py",
+)
+REFUSES_WHILE_ROWS = "refuse_if('select exists (select 1 from widgets)', 'widgets holds rows')\n"
+WIDGETS_AGAIN = sql("create table widgets (id integer primary key, name text not null)")
+
+
+def _copy_and_swap(temporary: str) -> str:
+    """Statements that build ``widgets`` anew under its own name, with every row and the schema
+    unchanged, key name included."""
+    return "\n".join(
+        [
+            sql(f"create table {temporary} (id integer primary key, name text not null)"),
+            sql(f"insert into {temporary} select id, name from widgets"),
+            sql("drop table widgets"),
+            sql(f"alter table {temporary} rename to widgets"),
+            sql(f"alter index {temporary}_pkey rename to widgets_pkey"),
+        ]
+    )
+
+
+REBUILDS_REFUSING = Rev(
+    "rebuilds",
+    ("0001",),
+    upgrade=_copy_and_swap("widgets_new"),
+    downgrade=REFUSES_WHILE_ROWS + sql("drop table widgets") + "\n" + WIDGETS_AGAIN,
+    file="0002_rebuilds.py",
+)
+INDEXES_REFUSING = Rev(
+    "indexes",
+    ("0001",),
+    upgrade=sql("create index widgets_name_idx on widgets (name)"),
+    downgrade=REFUSES_WHILE_ROWS + sql("drop index widgets_name_idx"),
+    file="0002_indexes.py",
+)
+
+
+def test_a_table_rebuilt_by_copy_and_swap_is_emptied_on_the_second_refusal_and_the_walk_passes(
+    with_urls: pytest.Pytester,
+) -> None:
+    """It refuses while the table holds rows: with the check's row removed the copied one is still
+    there, so only emptying the table lets it through, as for a table created under a new name."""
+    project = stairway_suite(
+        with_urls, (KEPT_WIDGETS, REBUILDS_REFUSING, probe_rev("0003", ("rebuilds",), "widgets"))
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("rebuilds")) == 3, "as it was, after the rows, after the tables"
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 2) for line in lines), lines
+    assert all(rows for rows in project.rows("widgets", "0003")), "filled again for the next one"
+
+
+def test_a_failure_after_the_walk_emptied_a_rebuilt_table_names_it_and_the_revision(
+    with_urls: pytest.Pytester,
+) -> None:
+    explodes = Rev("explodes", ("rebuilds",), upgrade=sql("select 1/0"), file="0003_explodes.py")
+    stairway_suite(with_urls, (KEPT_WIDGETS, REBUILDS_REFUSING, explodes))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "upgrade", "explodes", "0003_explodes.py")
+    assert "rebuilds" in text, "the revision at which the walk emptied a table"
+    assert "public.widgets" in text, "and the table"
+
+
+def test_the_same_refusal_of_a_revision_that_only_adds_an_index_is_emptied_the_same_way(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The control: a changed table, not a rebuilt one."""
+    project = stairway_suite(with_urls, (KEPT_WIDGETS, INDEXES_REFUSING))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("indexes")) == 3
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 2) for line in lines), lines
+
+
+# --- 19: a table rebuilt in the upgrade and rebuilt back in the downgrade ----------------------
+
+REBUILDS_AND_BACK = Rev(
+    "rebuilds_back",
+    ("0001",),
+    upgrade=_copy_and_swap("widgets_new"),
+    downgrade=_copy_and_swap("widgets_old"),
+    file="0002_rebuilds_back.py",
+)
+COPIED_BACK = "the rows are copied back and the table is another one"
+
+
+def test_a_table_rebuilt_and_rebuilt_back_counts_as_dropped_with_the_checks_row(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Known consequence: every row is copied back, but the table is dropped and created again, so
+    the check's row in it is reported lost."""
+    stairway_suite(with_urls, (KEPT_WIDGETS, REBUILDS_AND_BACK))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "rebuilds_back", "0002_rebuilds_back.py")
+    assert re.search(r"public\.widgets\s*\(1 rows\)", text), text
+
+
+def test_a_revision_that_rebuilds_a_table_and_back_passes_when_it_declares_the_drop(
+    with_urls: pytest.Pytester,
+) -> None:
+    declared = Rev(
+        REBUILDS_AND_BACK.id,
+        REBUILDS_AND_BACK.down,
+        upgrade=REBUILDS_AND_BACK.upgrade,
+        downgrade=REBUILDS_AND_BACK.downgrade,
+        header=f'DESTRUCTIVE_DOWNGRADE = "{COPIED_BACK}"',
+        file=REBUILDS_AND_BACK.file,
+    )
+    stairway_suite(with_urls, (KEPT_WIDGETS, declared))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    found = about(deviation_lines(result), "rebuilds_back", "public.widgets", COPIED_BACK)
+    assert len(found) == 1, deviation_lines(result)
+
+
 # --- 19: columns the database fills ---------------------------------------------------------------
 
 

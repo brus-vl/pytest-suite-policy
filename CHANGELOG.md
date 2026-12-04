@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 — unreleased
+
+- The generic migration check, second part: the `stairway` test. From an empty database, every revision is
+  upgraded to with rows in every table it created or changed and every empty table, filled, downgraded on its own
+  and compared with the schema before it, and upgraded to again and compared with the first upgrade. A downgrade
+  that drops a table or column holding the check's rows fails, unless the revision declares
+  `DESTRUCTIVE_DOWNGRADE = "<reason>"`, which the report prints as a deviation. A downgrade that raises having
+  changed nothing is a refusal, retried after the last fill's rows are removed and then after the revision's
+  tables are emptied. The hook `pytest_suite_migration_rows` gives rows where generated ones do not fit; the
+  setting `suite_migration_forward_only` lists released revisions that are upgraded and never undone. The report
+  prints one line per run with how far the walk got, its time, the refusals and the slowest revision.
+- The stairway works in a database of its own (`…_mig1`), which the stale cleanup recognises too.
+
 ## 0.7.0 — unreleased
 
 - The generic migration check, first part. With `suite_migration_check = alembic` the Alembic configuration file

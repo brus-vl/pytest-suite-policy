@@ -84,7 +84,7 @@ jobs:
           if [ "${{ matrix.alembic }}" = newest ]; then spec=alembic; else spec="alembic~=${{ matrix.alembic }}.0"; fi
           uv pip install --upgrade "$spec"
           uv run --no-sync python -c "import alembic; print(alembic.__version__)"
-      - run: uv run --no-sync pytest -p no:cacheprovider tests/test_migration_check_*.py
+      - run: uv run --no-sync pytest -p no:cacheprovider tests/test_migration_check_*.py tests/test_stairway_*.py tests/test_schema_snapshot.py tests/test_row_generator.py
       - name: Remove the stack
         if: always()
         run: docker compose down -v

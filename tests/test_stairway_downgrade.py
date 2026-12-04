@@ -493,6 +493,130 @@ def test_a_table_the_revision_created_and_renamed_counts_only_what_was_added_aft
     assert "(3 rows)" not in text
 
 
+KINDS_A_AND_B = hook_conftest(
+    'if table == "public.events_b":\n'
+    '    return [{"kind": "b"}]\n'
+    'return [{"kind": "a"}, {"kind": "b"}, {"kind": "b"}]'
+)
+TWO_PARTITIONS = Rev(
+    "0001",
+    upgrade=PARTITIONED_EVENTS + "\n" + PARTITION_A + "\n" + PARTITION_B,
+    downgrade=sql("drop table events"),
+    header=KEPT,
+    file="0001_events.py",
+)
+
+
+def test_a_partition_the_revision_detaches_and_its_downgrade_attaches_back_loses_nothing(
+    with_urls: pytest.Pytester,
+) -> None:
+    detaches = Rev(
+        "detaches",
+        ("0001",),
+        upgrade=sql("alter table events detach partition events_b"),
+        downgrade=sql("alter table events attach partition events_b for values in ('b')"),
+        file="0002_detaches.py",
+    )
+    stairway_suite(with_urls, (TWO_PARTITIONS, detaches), conftest=KINDS_A_AND_B)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+
+
+def test_a_column_dropped_from_a_partitioned_table_is_named_per_partition(
+    with_urls: pytest.Pytester,
+) -> None:
+    adds = Rev(
+        "adds_note",
+        ("0001",),
+        upgrade=sql("alter table events add column note text"),
+        downgrade=sql("alter table events drop column note"),
+        file="0002_note.py",
+    )
+    stairway_suite(with_urls, (TWO_PARTITIONS, adds), conftest=KINDS_A_AND_B)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "adds_note", "0002_note.py")
+    assert re.search(r"public\.events_a\.note\s*\(1 values\)", text), text
+    assert re.search(r"public\.events_b\.note\s*\(2 values\)", text), text
+    assert not re.search(r"public\.events\.note", text), "the partitioned table holds none"
+
+
+def test_a_column_dropped_from_a_parent_and_its_child_is_counted_once_per_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    family = Rev(
+        "0001",
+        upgrade=(
+            sql("create table people (id integer, name text)")
+            + "\n"
+            + sql("create table staff (badge text) inherits (people)")
+        ),
+        downgrade=sql("drop table staff") + "\n" + sql("drop table people"),
+        header=KEPT,
+        file="0001_family.py",
+    )
+    adds = Rev(
+        "adds_nick",
+        ("0001",),
+        upgrade=sql("alter table people add column nick text"),
+        downgrade=sql("alter table people drop column nick"),
+        file="0002_nick.py",
+    )
+    stairway_suite(with_urls, (family, adds))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "adds_nick", "0002_nick.py")
+    assert re.search(r"public\.people\.nick\s*\(1 values\)", text), text
+    assert re.search(r"public\.staff\.nick\s*\(1 values\)", text), text
+    assert "(2 values)" not in text, "the child's values are not the parent's as well"
+
+
+COPY_AND_SWAP = Rev(
+    "rebuilds",
+    ("0001",),
+    upgrade=(
+        sql("create table widgets_new (id integer primary key, name text not null)")
+        + "\n"
+        + sql("insert into widgets_new select id, name from widgets")
+        + "\n"
+        + sql("drop table widgets")
+        + "\n"
+        + sql("alter table widgets_new rename to widgets")
+        + "\n"
+        + sql("alter index widgets_new_pkey rename to widgets_pkey")
+    ),
+    downgrade=(
+        sql("drop table widgets")
+        + "\n"
+        + sql("create table widgets (id integer primary key, name text not null)")
+    ),
+    file="0002_rebuilds.py",
+)
+
+
+def test_a_table_rebuilt_by_copy_and_swap_gets_the_checks_row_so_its_lossy_downgrade_fails(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The schema is the same, so only that the table is new says it must be filled; the copied
+    row is the revision's own and the check's is what the downgrade loses."""
+    stairway_suite(with_urls, (WIDGETS, COPY_AND_SWAP))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "rebuilds", "0002_rebuilds.py")
+    assert re.search(r"public\.widgets\s*\(1 rows\)", text), text
+
+
 # --- 19: columns the database fills ---------------------------------------------------------------
 
 

@@ -97,6 +97,27 @@ def test_an_unchanged_table_with_rows_is_left_alone_and_an_empty_one_is_filled(
     assert _to_fill(connection, before) == ["public.hollow"]
 
 
+def test_a_renewed_table_is_filled_though_its_schema_did_not_change(
+    connection: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """Built anew under the name it had (copied, swapped, renamed), it is a table the revision
+    created even when it reads the same."""
+    _run(
+        connection,
+        "create table old (id integer)",
+        "insert into old values (1)",
+        "create table steady (id integer)",
+        "insert into steady values (1)",
+    )
+    before = read_schema(connection, VERSIONS)
+    current = read_schema(connection, VERSIONS)
+
+    assert _generator().tables_to_fill(connection, before, current) == []
+    assert _generator().tables_to_fill(connection, before, current, renewed=["public.old"]) == [
+        "public.old"
+    ]
+
+
 CHANGES = {
     "a column added": "alter table old add column extra text",
     "a column retyped": "alter table old alter column id type bigint",

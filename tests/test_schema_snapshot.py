@@ -418,6 +418,73 @@ def test_holdings_count_a_partitioned_table_by_its_parent_rows(scratch: Database
     assert held.rows["public.events"] == 10
 
 
+def test_holdings_give_each_physical_table_its_own_rows_and_values(scratch: DatabaseUrl) -> None:
+    _run(
+        scratch,
+        "create table events (id integer, kind text) partition by list (kind)",
+        "create table events_a partition of events for values in ('a')",
+        "create table events_b partition of events for values in ('b')",
+        "insert into events values (1, 'a'), (2, 'b'), (3, 'b'), (4, 'b')",
+        "update events set id = null where id = 4",
+    )
+
+    held = _holdings(scratch)
+
+    assert held.own["public.events"] == 0, "a partitioned table holds none of its own"
+    assert held.own["public.events_a"] == 1
+    assert held.own["public.events_b"] == 3
+    assert held.rows["public.events"] == 4, "its rows still count its partitions"
+    assert held.values["public.events.id"] == 0, "nor does it hold values"
+    assert held.values["public.events_a.id"] == 1
+    assert held.values["public.events_b.id"] == 2, "the null is not a value"
+    assert held.values["public.events_b.kind"] == 3
+
+
+def test_holdings_give_an_inheriting_table_and_its_parent_each_their_own(
+    scratch: DatabaseUrl,
+) -> None:
+    _run(
+        scratch,
+        "create table people (id integer, name text)",
+        "create table staff (badge text) inherits (people)",
+        "insert into people values (1, 'ann')",
+        "insert into staff (id, name, badge) values (2, 'bob', 'b1'), (3, null, 'b2')",
+    )
+
+    held = _holdings(scratch)
+
+    assert held.own["public.people"] == 1
+    assert held.own["public.staff"] == 2
+    assert held.rows["public.people"] == 3, "the parent's rows count the children"
+    assert held.values["public.people.name"] == 1, "only what lies in the parent itself"
+    assert held.values["public.staff.name"] == 1
+    assert held.values["public.staff.id"] == 2
+    assert held.values["public.staff.badge"] == 2
+
+
+def test_holdings_give_a_partition_and_its_columns_an_identity_that_survives_a_detach(
+    scratch: DatabaseUrl,
+) -> None:
+    _run(
+        scratch,
+        "create table events (id integer, kind text) partition by list (kind)",
+        "create table events_b partition of events for values in ('b')",
+        "insert into events values (1, 'b')",
+    )
+    first = _holdings(scratch)
+
+    _run(
+        scratch,
+        "alter table events detach partition events_b",
+        "alter table events attach partition events_b for values in ('b')",
+    )
+    second = _holdings(scratch)
+
+    for key in ("public.events_b", "public.events_b.id", "public.events_b.kind"):
+        assert key in first.identity, key
+        assert first.identity[key] == second.identity[key], key
+
+
 def test_holdings_identity_stays_for_an_object_that_stays(scratch: DatabaseUrl) -> None:
     _run(scratch, PEOPLE, "insert into people values (1, 'ann', 30)")
     first = _holdings(scratch)
@@ -941,3 +1008,87 @@ def test_a_column_the_revision_created_and_renamed_still_counts_only_what_came_a
     lost = walk.lost("alter table users drop column handle")
 
     assert lost == ["column public.users.handle (1 values)"]
+
+
+# --- lost data: every physical table is held alike (partitions, inheriting tables, rebuilds) ---
+
+
+WIDGETS_AGAIN = "create table widgets (id integer primary key, name text not null)"
+# A rebuild a product runs to change what a plain ``alter`` cannot: the table is new, the schema the
+# same, even the name of its key.
+COPY_AND_SWAP = (
+    "create table widgets_new (id integer primary key, name text not null)",
+    "insert into widgets_new select id, name from widgets",
+    "drop table widgets",
+    "alter table widgets_new rename to widgets",
+    "alter index widgets_new_pkey rename to widgets_pkey",
+)
+
+
+def test_a_partition_the_revision_detached_and_its_downgrade_attaches_back_loses_nothing(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(scratch, [EVENTS, EVENTS_A, EVENTS_B])
+    walk.upgraded("alter table events detach partition events_b")
+    walk.filled("insert into events_b values (1, 'b')", "insert into events values (2, 'a')")
+
+    lost = walk.lost("alter table events attach partition events_b for values in ('b')")
+
+    assert lost == []
+
+
+def test_a_column_dropped_from_a_partitioned_table_is_named_per_partition_with_its_count(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(scratch, [EVENTS, EVENTS_A, EVENTS_B])
+    walk.upgraded("alter table events add column note text")
+    walk.filled("insert into events values (1, 'a', 'x'), (2, 'b', 'y'), (3, 'b', 'z')")
+
+    lost = walk.lost("alter table events drop column note")
+
+    assert "column public.events_a.note (1 values)" in lost
+    assert "column public.events_b.note (2 values)" in lost
+    assert not any(line.startswith("column public.events.note") for line in lost)
+    assert len(lost) == 2
+
+
+def test_a_column_dropped_from_a_parent_and_its_child_is_counted_once_per_table(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(
+        scratch,
+        [
+            "create table people (id integer, name text)",
+            "create table staff (badge text) inherits (people)",
+        ],
+    )
+    walk.upgraded("alter table people add column nick text")
+    walk.filled(
+        "insert into people (id, nick) values (1, 'a')",
+        "insert into staff (id, nick, badge) values (2, 'b', 'x'), (3, 'c', 'y')",
+    )
+
+    lost = walk.lost("alter table people drop column nick")
+
+    assert "column public.people.nick (1 values)" in lost, "not the child's values as well"
+    assert "column public.staff.nick (2 values)" in lost
+    assert len(lost) == 2
+
+
+def test_a_table_rebuilt_under_its_old_name_by_copy_and_swap_counts_only_what_came_after(
+    scratch: DatabaseUrl,
+) -> None:
+    """The revision made a new table, so its copied rows are its own and the check's row is not."""
+    walk = _walk(
+        scratch,
+        [
+            "create table widgets (id integer primary key, name text not null)",
+            "insert into widgets values (1, 'a'), (2, 'b')",
+        ],
+    )
+    walk.upgraded(*COPY_AND_SWAP)
+    walk.filled("insert into widgets values (3, 'c')")
+
+    lost = walk.lost("drop table widgets", WIDGETS_AGAIN)
+
+    assert lost == ["table public.widgets (1 rows)"]

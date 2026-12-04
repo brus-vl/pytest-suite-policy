@@ -15,8 +15,9 @@ Not compared: column order, sequence positions, objects owned by extensions, sys
 snapshots are equal exactly when the schemas are, and their difference is a list of lines a person
 can read.
 
-Holdings say how much data the tables hold: rows per table and partition, and non-null values per
-column other than stored generated ones. Contents
+Holdings say how much data the tables hold: rows per table and partition, both with its
+descendants and on its own, and non-null values per column other than stored generated ones.
+Contents
 are each table's row count and the md5 of the sorted md5 digests of its rows' text. Both are read
 in the same process under the same session settings, so two reads compare.
 
@@ -50,15 +51,15 @@ class Holdings:
     column's table ``oid`` and ``attnum``), which changes when the object is dropped and created
     again.
 
-    A partition is held twice: in the count of the table it belongs to, and on its own (its rows
-    and its identity, not its columns), so a dropped partition is seen. ``parents`` maps each
-    partition to the table it is a partition of. A stored generated column is not held: the
-    database, not the check, puts its values in."""
+    ``rows`` counts a table with its partitions and inheriting tables; ``own`` counts only the
+    rows that physically lie in the table itself (none for a partitioned table). Partitions are
+    held too, by rows, own rows and identity, not by columns. A stored generated column is not
+    held: the database, not the check, puts its values in."""
 
     rows: Mapping[str, int]
     values: Mapping[str, int]
     identity: Mapping[str, str]
-    parents: Mapping[str, str] = field(default_factory=dict)
+    own: Mapping[str, int] = field(default_factory=dict)
 
 
 def read_schema(connection: Connection, version_table: str) -> dict[str, str]:
@@ -113,31 +114,34 @@ def changed_tables(previous: Snapshot, current: Snapshot) -> list[str]:
 def read_holdings(connection: Connection, version_table: str) -> Holdings:
     """What every table of the database except ``version_table`` holds now."""
     rows: dict[str, int] = {}
+    own: dict[str, int] = {}
     values: dict[str, int] = {}
     identity: dict[str, str] = {}
     for table, oid, columns in _tables_with_columns(connection, version_table):
         identity[table] = str(oid)
-        counted = ", ".join(f"count({_identifier(name)})" for name, _ in columns)
+        counted = "".join(f", count({_identifier(name)})" for name, _ in columns)
         found = connection.execute(
-            f"select count(*){', ' if counted else ''}{counted} from {_quoted(table)}"
+            f"select count(*), ({_OWN_ROWS}{_quoted(table)}){counted} from {_quoted(table)}"
         ).fetchone()
         assert found is not None
         rows[table] = int(str(found[0]))
-        for (name, number), count in zip(columns, found[1:], strict=True):
+        own[table] = int(str(found[1]))
+        for (name, number), count in zip(columns, found[2:], strict=True):
             column = f"{table}.{name}"
             values[column] = int(str(count))
             identity[column] = f"{oid}.{number}"
-    parents: dict[str, str] = {}
-    for partition, relation, parent in connection.execute(_PARTITIONS).fetchall():
+    for partition, relation in connection.execute(_PARTITIONS).fetchall():
         name = str(partition)
         if name == version_table:
             continue
-        found = connection.execute(f"select count(*) from {_quoted(name)}").fetchone()
+        found = connection.execute(
+            f"select count(*), ({_OWN_ROWS}{_quoted(name)}) from {_quoted(name)}"
+        ).fetchone()
         assert found is not None
         rows[name] = int(str(found[0]))
+        own[name] = int(str(found[1]))
         identity[name] = str(relation)
-        parents[name] = str(parent)
-    return Holdings(rows=rows, values=values, identity=identity, parents=parents)
+    return Holdings(rows=rows, values=values, identity=identity, own=own)
 
 
 def read_contents(connection: Connection, version_table: str) -> dict[str, tuple[int, str]]:
@@ -171,6 +175,10 @@ def lost_data(
     what they held right after the upgrade, before the check put its rows in. An object the revision
     created counts only what it held beyond ``seeded``; one that existed before counts everything in
     ``held``.
+
+    A table counts the rows that physically lie in it (``own``): a partitioned table holds none of
+    its own, so dropping one is charged to each of its partitions that is gone, and a partition
+    detached and kept loses nothing.
     Lines read ``table public.users (1 rows)`` and ``column public.users.nickname (1 values)``.
     """
     lost: list[str] = []
@@ -179,9 +187,7 @@ def lost_data(
         if not _gone(f"{_TABLE}{table}", table, after, held, remaining):
             continue
         gone_tables.add(table)
-        if _an_ancestor_gone(table, after, held, remaining):
-            continue
-        count = _beyond(table, previous, f"{_TABLE}{table}", held.rows, seeded.rows)
+        count = _beyond(table, previous, f"{_TABLE}{table}", held.own, seeded.own)
         if count:
             lost.append(f"table {table} ({count} rows)")
     for key in before:
@@ -206,16 +212,6 @@ def _gone(key: str, name: str, after: Snapshot, held: Holdings, remaining: Holdi
     if was is None:
         return key not in after
     return was not in remaining.identity.values()
-
-
-def _an_ancestor_gone(table: str, after: Snapshot, held: Holdings, remaining: Holdings) -> bool:
-    """``table`` is a partition of a table that is gone too, whose count already holds its rows."""
-    parent = held.parents.get(table)
-    while parent is not None:
-        if _gone(f"{_TABLE}{parent}", parent, after, held, remaining):
-            return True
-        parent = held.parents.get(parent)
-    return False
 
 
 def _beyond(
@@ -397,13 +393,12 @@ _TABLES_WITH_COLUMNS = f"""
 """
 
 
+_OWN_ROWS = "select count(*) from only "
+
 _PARTITIONS = f"""
-    select n.nspname || '.' || c.relname, c.oid::bigint, pn.nspname || '.' || p.relname
+    select n.nspname || '.' || c.relname, c.oid::bigint
     from pg_class c
     join pg_namespace n on n.oid = c.relnamespace
-    join pg_inherits i on i.inhrelid = c.oid
-    join pg_class p on p.oid = i.inhparent
-    join pg_namespace pn on pn.oid = p.relnamespace
     where c.relkind in ('r', 'p') and c.relispartition and {_OWN_NAMESPACE}
         and {_not_extension_member("pg_class", "c.oid")}
     order by 1

@@ -308,7 +308,9 @@ For each revision, with `P` the schema before it:
    objects owned by an extension and system schemas are not compared. And it must not drop a table or column
    holding data the check put in: one that existed before the revision counts everything it held, one the revision
    created counts only what was added after its upgrade, so rows the revision seeded are its own to remove. A
-   partition counts on its own; a stored generated column holds nothing the check put in. A
+   table counts the rows that lie in it: a partitioned table holds none of its own, so dropping one counts each of
+   its partitions dropped with it, and a partition detached and kept lost nothing. A stored generated column holds
+   nothing the check put in. A
    table or column dropped and created again counts as dropped; one renamed does not. A downgrade that raises,
    having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill and
    tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.

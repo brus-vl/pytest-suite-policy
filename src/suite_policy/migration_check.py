@@ -683,7 +683,8 @@ DEFAULT_VERSION_TABLE = "public.alembic_version"
 
 def _renewed(existed: Holdings, upgraded: Holdings) -> list[str]:
     """The tables whose identity the upgrade gave them anew, whatever their names: the revision
-    created them, so they get the check's rows as tables it created by name do."""
+    created them, so they are filled with the check's rows, and emptied on a second refusal, as
+    tables it created by name are."""
     earlier = set(existed.identity.values())
     return [table for table in upgraded.own if upgraded.identity[table] not in earlier]
 

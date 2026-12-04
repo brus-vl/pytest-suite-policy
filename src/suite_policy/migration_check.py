@@ -444,7 +444,7 @@ class _Walk:
                 if attempt == 1:
                     tried.append(self._remove(revision, inserted))
                 elif attempt == 2:
-                    tried.append(self._empty(revision, previous))
+                    tried.append(self._empty(revision, previous, _renewed(existed, seeded)))
                 else:
                     self._stop(
                         "downgrade",
@@ -511,8 +511,9 @@ class _Walk:
             return "with nothing to remove, since the check's last fill put in no rows"
         return f"with the {count} rows of the check's last fill removed from {tables}"
 
-    def _empty(self, revision: Revision, previous: Snapshot) -> str:
-        """Empty the tables the revision created or changed; say what the next attempt runs with."""
+    def _empty(self, revision: Revision, previous: Snapshot, renewed: Sequence[str]) -> str:
+        """Empty the tables the revision created — by name or anew under an old one (``renewed``)
+        — or changed; say what the next attempt runs with."""
         import psycopg
 
         from suite_policy.row_generator import empty_tables
@@ -520,7 +521,9 @@ class _Walk:
 
         current = self._read_schema()
         tables = [
-            table for table in changed_tables(previous, current) if table != self.version_table
+            table
+            for table in dict.fromkeys([*changed_tables(previous, current), *renewed])
+            if table != self.version_table
         ]
         try:
             with self._connect() as connection:

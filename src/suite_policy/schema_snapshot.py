@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 Snapshot = Mapping[str, str]
 """``{"column public.users.nickname": "text NULL", …}``: one entry per object of the schema."""
 
+Contents = Mapping[str, tuple[int, str]]
+"""``{"public.users": (3, "<md5>"), …}``: each table's row count and the digest of its rows."""
+
 
 @dataclass(frozen=True)
 class Holdings:

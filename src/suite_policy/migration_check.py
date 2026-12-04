@@ -32,8 +32,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from typing import TYPE_CHECKING, ClassVar, NoReturn, TypeVar
 
 import pytest
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     import psycopg
 
     from suite_policy.row_generator import Inserted, RowGenerator
-    from suite_policy.schema_snapshot import Holdings, Snapshot
+    from suite_policy.schema_snapshot import Connection, Contents, Holdings, Snapshot
 
 DEVIATION_PROPERTY = "suite_migration_deviation"
 """A ``user_property`` whose value is the list of a test's deviation lines."""
@@ -58,6 +59,8 @@ ALEMBIC = "alembic"
 KIND = "migration"
 EXTRA = "pytest-suite-policy[alembic]"
 FORWARD_ONLY = "suite_migration_forward_only"
+
+_Read = TypeVar("_Read")
 # one_head's runner gets the database variables pointed at a database that is never created, so
 # product code that reads them at import can be imported, and any connection fails.
 _NO_DATABASE_SUFFIX = "mig0"
@@ -302,6 +305,15 @@ def forward_only_problem(chain: Chain, listed: Sequence[str]) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _Moment:
+    """The schema, the holdings and the contents of the database at one moment."""
+
+    schema: Snapshot
+    holdings: Holdings
+    contents: Contents
+
+
 class _Stopped(Exception):
     """The walk stopped at a failure."""
 
@@ -353,11 +365,11 @@ class _Walk:
 
     def _turn(self, revision: Revision) -> None:
         self.step = "upgrade"
-        (previous,) = self._read(schema=True)
+        previous = self._read_schema()
         reply = self._apply(revision)
         if not reply.ok:
             self._stop("upgrade", reply.error, revision)
-        upgraded, seeded = self._read(schema=True, holdings=True)
+        upgraded, seeded = self._read_schema_and_holdings()
         self.step = "rows"
         inserted = self._fill(revision, previous, upgraded)
         if revision.id in self.forward_only:
@@ -380,7 +392,7 @@ class _Walk:
         reply = self._apply(revision)
         if not reply.ok:
             self._stop("re-upgrade", reply.error, revision)
-        (again,) = self._read(schema=True)
+        again = self._read_schema()
         differences = _differences(upgraded, again)
         if differences:
             self._stop(
@@ -406,17 +418,17 @@ class _Walk:
 
         tried = ["as it was"]
         for attempt in (1, 2, 3):
-            before, held, contents = self._read(schema=True, holdings=True, contents=True)
+            before = self._read_everything()
             try:
                 reply = self.runner.undo(revision.id)
             except RunnerGone as error:
                 self._stop("downgrade", str(error), revision)
             if not reply.ok:
-                after, after_contents = self._read(schema=True, contents=True)
-                changed = schema_differences(before, after) + [
+                after, after_contents = self._read_schema_and_contents()
+                changed = schema_differences(before.schema, after) + [
                     f"rows of {table} changed"
-                    for table in sorted(set(contents) | set(after_contents))
-                    if contents.get(table) != after_contents.get(table)
+                    for table in sorted(set(before.contents) | set(after_contents))
+                    if before.contents.get(table) != after_contents.get(table)
                 ]
                 if changed:
                     self._stop(
@@ -440,7 +452,7 @@ class _Walk:
                         revision,
                     )
                 continue
-            after, remaining = self._read(schema=True, holdings=True)
+            after, remaining = self._read_schema_and_holdings()
             problems: list[str] = []
             differences = _differences(previous, after)
             if differences:
@@ -448,7 +460,7 @@ class _Walk:
                     "the schema after the downgrade differs from the schema before the "
                     "revision:\n" + differences
                 )
-            lost = lost_data(previous, before, after, held, seeded, remaining)
+            lost = lost_data(previous, before.schema, after, before.holdings, seeded, remaining)
             if lost and revision.deliberate is None:
                 problems.append(
                     "the downgrade dropped data the check put in: "
@@ -503,7 +515,7 @@ class _Walk:
         from suite_policy.row_generator import empty_tables
         from suite_policy.schema_snapshot import changed_tables
 
-        (current,) = self._read(schema=True)
+        current = self._read_schema()
         tables = [
             table for table in changed_tables(previous, current) if table != self.version_table
         ]
@@ -558,25 +570,51 @@ class _Walk:
 
         return psycopg.connect(self.url.libpq, autocommit=True)
 
-    def _read(
-        self, *, schema: bool = False, holdings: bool = False, contents: bool = False
-    ) -> list[Any]:
-        """What the database holds now, read in one read-only ``REPEATABLE READ`` transaction:
-        the schema, the holdings and the contents asked for, in that order."""
-        import psycopg
+    def _read_schema(self) -> Snapshot:
+        from suite_policy.schema_snapshot import read_schema
 
+        return self._in_one_read(lambda connection: read_schema(connection, self.version_table))
+
+    def _read_schema_and_holdings(self) -> tuple[Snapshot, Holdings]:
+        from suite_policy.schema_snapshot import read_holdings, read_schema
+
+        return self._in_one_read(
+            lambda connection: (
+                read_schema(connection, self.version_table),
+                read_holdings(connection, self.version_table),
+            )
+        )
+
+    def _read_schema_and_contents(self) -> tuple[Snapshot, Contents]:
+        from suite_policy.schema_snapshot import read_contents, read_schema
+
+        return self._in_one_read(
+            lambda connection: (
+                read_schema(connection, self.version_table),
+                read_contents(connection, self.version_table),
+            )
+        )
+
+    def _read_everything(self) -> _Moment:
         from suite_policy.schema_snapshot import read_contents, read_holdings, read_schema
 
-        found: list[Any] = []
+        return self._in_one_read(
+            lambda connection: _Moment(
+                schema=read_schema(connection, self.version_table),
+                holdings=read_holdings(connection, self.version_table),
+                contents=read_contents(connection, self.version_table),
+            )
+        )
+
+    def _in_one_read(self, read: Callable[[Connection], _Read]) -> _Read:
+        """What ``read`` finds in the database now, in one read-only ``REPEATABLE READ``
+        transaction, so its parts describe one moment."""
+        import psycopg
+
         with psycopg.connect(self.url.libpq) as connection:
             connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             connection.read_only = True
-            if schema:
-                found.append(read_schema(connection, self.version_table))
-            if holdings:
-                found.append(read_holdings(connection, self.version_table))
-            if contents:
-                found.append(read_contents(connection, self.version_table))
+            found = read(connection)
             connection.rollback()
         return found
 

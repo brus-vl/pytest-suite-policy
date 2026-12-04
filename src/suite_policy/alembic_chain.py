@@ -25,11 +25,17 @@ class Revision:
     """One revision of the chain.
 
     ``down`` holds the revisions it comes down from: none for a base, two or more for a merge.
+    ``depends`` holds the revisions of the same chain it names in ``depends_on``.
+    ``deliberate`` is the reason the revision gives for a downgrade that drops data, or ``None``.
+    ``has_downgrade`` says whether the module defines a module-level ``downgrade`` function.
     """
 
     id: str
     down: tuple[str, ...]
     path: Path
+    depends: tuple[str, ...] = ()
+    deliberate: str | None = None
+    has_downgrade: bool = True
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,22 @@ class Chain:
 
 class ChainUnreadable(RuntimeError):
     """Alembic could not read the chain: a missing script location, a revision that breaks."""
+
+
+DELIBERATE_MARK = "DESTRUCTIVE_DOWNGRADE"
+"""A revision declares that its downgrade drops data on purpose with a module-level string constant
+of this name, read from the file's source with ``ast`` rather than taken from the imported module::
+
+    DESTRUCTIVE_DOWNGRADE = "the import log is rebuilt from the bank's statements"
+"""
+
+
+def deliberate_reason(source: str) -> str | None:
+    """The reason a revision's source gives in ``DESTRUCTIVE_DOWNGRADE``: a module-level plain or
+    annotated assignment of a non-empty string literal. ``None`` otherwise; one inside a function, a
+    class or a conditional block does not count. Two module-level assignments raise
+    ``ChainUnreadable``."""
+    raise NotImplementedError
 
 
 def alembic_config(config_path: Path, root: Path) -> Config:

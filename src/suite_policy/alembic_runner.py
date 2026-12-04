@@ -79,11 +79,13 @@ _KEPT_LINES = 400
 @dataclass(frozen=True)
 class Reply:
     """What one command did: ``ok``, or the error that stopped it with the end of the runner's
-    standard error, and the revision whose upgrade step failed (empty otherwise)."""
+    standard error; the revision whose step failed (empty otherwise); and Alembic's version table
+    as ``schema.table``, when the command ran ``env.py``."""
 
     ok: bool
     error: str = ""
     revision: str = ""
+    version_table: str = ""
 
 
 class RunnerGone(RuntimeError):
@@ -254,6 +256,11 @@ class AlembicProcess:
 
     def apply(self, revisions: Sequence[str]) -> Reply:
         return self._reply(self._ask({"command": "apply", "revisions": list(revisions)}))
+
+    def undo(self, revision: str) -> Reply:
+        """The one downgrade step of ``revision``, leaving every other applied revision as it is
+        (a merge un-merges into its parents)."""
+        raise NotImplementedError
 
     def check(self) -> Reply:
         """``alembic check``: the product's target metadata compared with the database, through

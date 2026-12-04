@@ -37,7 +37,11 @@ from suite_policy.alembic_runner import AlembicProcess, Reply, RunnerGone
 from suite_policy.run import LIMIT, SETTINGS, settings_of, state_of
 from suite_policy.settings import Settings
 
-STEPS = ("setup", "upgrade", "comparison")
+DEVIATION_PROPERTY = "suite_migration_deviation"
+"""A ``user_property`` whose value is the list of a test's deviation lines."""
+SUMMARY_PROPERTY = "suite_migration_summary"
+"""A ``user_property`` whose value is the list of a test's summary lines."""
+STEPS = ("setup", "upgrade", "rows", "downgrade", "re-upgrade", "comparison")
 ALEMBIC = "alembic"
 KIND = "migration"
 EXTRA = "pytest-suite-policy[alembic]"
@@ -216,6 +220,17 @@ class OneHead(_CheckItem):
                 "must have exactly one. Join them with a merge revision (alembic merge heads).",
                 pytrace=False,
             )
+
+
+class Stairway(_CheckItem):
+    """From an empty database, every revision in order: upgraded to with rows in every table,
+    filled,
+    downgraded to what came before and upgraded to again, the schema compared at each step."""
+
+    uses_database = True
+
+    def runtest(self) -> None:
+        raise NotImplementedError
 
 
 class ModelsMatch(_CheckItem):

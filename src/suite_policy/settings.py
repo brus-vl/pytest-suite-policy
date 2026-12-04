@@ -129,6 +129,10 @@ def add_ini(parser: pytest.Parser) -> None:
         "suite_migration_compare",
         "The migration check compares the product's models with the migrated schema",
     )
+    lines(
+        "suite_migration_forward_only",
+        "Revisions released before downgrades were required: upgraded with rows, never undone",
+    )
     text("suite_lock_timeout", "lock_timeout of the package's connections", DEFAULT_LOCK_TIMEOUT)
     text(
         "suite_hang_factor",
@@ -166,6 +170,7 @@ class Settings:
     migration_check: str
     alembic_config: str
     migration_compare: bool
+    migration_forward_only: tuple[str, ...]
 
     @property
     def migrate_command(self) -> str:
@@ -267,4 +272,5 @@ def read(config: pytest.Config) -> Settings:
         migration_check=str(config.getini("suite_migration_check")).strip(),
         alembic_config=str(config.getini("suite_alembic_config")).strip() or DEFAULT_ALEMBIC_CONFIG,
         migration_compare=bool(config.getini("suite_migration_compare")),
+        migration_forward_only=_lines(config, "suite_migration_forward_only", ()),
     )

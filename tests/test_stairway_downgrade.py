@@ -416,6 +416,83 @@ def test_a_table_attached_as_a_partition_and_dropped_with_the_new_parent_is_name
     assert not re.search(r"public\.events\s*\(", text), "the new parent held none"
 
 
+RENAMES_THE_TABLE = Rev(
+    "renames",
+    ("0001",),
+    upgrade=sql("alter table widgets rename to gadgets"),
+    downgrade=(
+        sql("drop table gadgets")
+        + "\n"
+        + sql("create table widgets (id integer primary key, name text not null)")
+    ),
+    file="0002_renames.py",
+)
+
+
+def test_a_table_the_revision_renamed_and_its_downgrade_drops_is_named_with_every_row_it_held(
+    with_urls: pytest.Pytester,
+) -> None:
+    """``widgets`` held the first revision's row; renamed, it is filled again: two rows, all of
+    them its own to lose, though the downgrade makes the old table again so the schema matches."""
+    stairway_suite(with_urls, (WIDGETS, RENAMES_THE_TABLE))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "renames", "0002_renames.py")
+    assert re.search(r"public\.gadgets\s*\(2 rows\)", text), text
+
+
+def test_a_column_the_revision_renamed_and_its_downgrade_drops_counts_every_value_it_held(
+    with_urls: pytest.Pytester,
+) -> None:
+    renames = Rev(
+        "renames",
+        ("0001",),
+        upgrade=sql("alter table widgets rename column label to title"),
+        downgrade=(
+            sql("alter table widgets drop column title")
+            + "\n"
+            + sql("alter table widgets add column label text")
+        ),
+        file="0002_renames.py",
+    )
+    stairway_suite(with_urls, (LABELLED, renames))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "renames", "0002_renames.py")
+    assert re.search(r"public\.widgets\.title\s*\(2 values\)", text), text
+
+
+def test_a_table_the_revision_created_and_renamed_counts_only_what_was_added_after_its_upgrade(
+    with_urls: pytest.Pytester,
+) -> None:
+    kinds = Rev(
+        "kinds",
+        upgrade=(
+            sql("create table kinds (id serial primary key, label text not null unique)")
+            + "\n"
+            + sql("insert into kinds (label) values ('alpha'), ('beta')")
+            + "\n"
+            + sql("alter table kinds rename to kinds_x")
+        ),
+        downgrade=sql("drop table kinds_x"),
+        file="0001_kinds.py",
+    )
+    stairway_suite(with_urls, (kinds,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert re.search(r"public\.kinds_x\s*\(1 rows\)", text), text
+    assert "(3 rows)" not in text
+
+
 # --- 19: columns the database fills ---------------------------------------------------------------
 
 

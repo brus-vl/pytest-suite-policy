@@ -543,17 +543,20 @@ def test_contents_leave_out_the_version_table(scratch: DatabaseUrl) -> None:
 
 @dataclass
 class Walk:
-    """The six arguments of ``lost_data`` taken from a database as a walk takes them: around one
-    revision's upgrade, the check's fill, and one successful downgrade."""
+    """The arguments of ``lost_data`` taken from a database as a walk takes them: around one
+    revision's upgrade (the holdings before it too), the check's fill, and one successful
+    downgrade."""
 
     url: DatabaseUrl
     previous: Snapshot | None = None
     before: Snapshot | None = None
     held: Holdings | None = None
     seeded: Holdings | None = None
+    existed: Holdings | None = None
 
     def start(self) -> None:
         self.previous = _schema(self.url)
+        self.existed = _holdings(self.url)
 
     def upgraded(self, *statements: str) -> None:
         """The revision's upgrade ran: the schema and what it seeded."""
@@ -579,6 +582,7 @@ class Walk:
             self.held,
             self.seeded,
             _holdings(self.url),
+            existed=self.existed,
         )
 
 
@@ -741,6 +745,7 @@ def test_several_losses_are_all_listed_one_line_each(scratch: DatabaseUrl) -> No
 EVENTS = "create table events (id integer, kind text) partition by list (kind)"
 EVENTS_A = "create table events_a partition of events for values in ('a')"
 EVENTS_B = "create table events_b partition of events for values in ('b')"
+PLAIN_EVENTS = "create table events (id integer, kind text)"
 PLAIN_EVENTS_A = "create table events_a (id integer, kind text)"
 # What a product runs to partition a table it already has: a new parent takes the old table in.
 ATTACH_EVENTS_A = (EVENTS, "alter table events attach partition events_a for values in ('a')")
@@ -849,3 +854,90 @@ def test_dropping_a_column_the_database_numbers_still_loses_the_values_it_held(
     lost = walk.lost("alter table items drop column seq")
 
     assert "column public.items.seq (1 values)" in lost
+
+
+# --- lost data: whether the revision created an object is judged by identity ---------------------
+
+
+def test_a_table_the_revision_renamed_and_its_downgrade_drops_is_named_with_every_row_it_held(
+    scratch: DatabaseUrl,
+) -> None:
+    """The rows it held before the revision are its own as much as the one the check added; the
+    downgrade makes the old name again so that the schema reads as before."""
+    walk = _walk(scratch, [PLAIN_EVENTS, "insert into events values (1, 'a')"])
+    walk.upgraded("alter table events rename to events_x")
+    walk.filled("insert into events_x values (2, 'a')")
+
+    lost = walk.lost("drop table events_x", PLAIN_EVENTS)
+
+    assert "table public.events_x (2 rows)" in lost
+
+
+def test_a_table_renamed_into_a_partition_and_dropped_with_the_new_parent_counts_every_row(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(scratch, [PLAIN_EVENTS, "insert into events values (1, 'a')"])
+    walk.upgraded(
+        "alter table events rename to events_a",
+        EVENTS,
+        "alter table events attach partition events_a for values in ('a')",
+    )
+    walk.filled("insert into events values (2, 'a')")
+
+    lost = walk.lost("drop table events", PLAIN_EVENTS)
+
+    assert "table public.events_a (2 rows)" in lost
+    assert not _parent_is_listed(lost)
+
+
+def test_a_column_the_revision_renamed_and_its_downgrade_drops_counts_every_value_it_held(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(
+        scratch,
+        [
+            "create table users (id integer primary key, nickname text)",
+            "insert into users values (10, 'a'), (11, 'b')",
+        ],
+    )
+    walk.upgraded("alter table users rename column nickname to handle")
+    walk.filled("insert into users values (1, 'c')")
+
+    lost = walk.lost(
+        "alter table users drop column handle", "alter table users add column nickname text"
+    )
+
+    assert "column public.users.handle (3 values)" in lost
+    assert not any(line.startswith("table ") for line in lost), "the table stays"
+
+
+def test_a_table_the_revision_created_and_renamed_still_counts_only_what_came_after_its_upgrade(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(scratch)
+    walk.upgraded(
+        "create table kinds (id integer primary key)",
+        "insert into kinds values (10), (11), (12)",
+        "alter table kinds rename to kinds_x",
+    )
+    walk.filled("insert into kinds_x values (1)")
+
+    lost = walk.lost("drop table kinds_x")
+
+    assert lost == ["table public.kinds_x (1 rows)"]
+
+
+def test_a_column_the_revision_created_and_renamed_still_counts_only_what_came_after_its_upgrade(
+    scratch: DatabaseUrl,
+) -> None:
+    walk = _walk(scratch, ["create table users (id integer primary key)"])
+    walk.upgraded(
+        "alter table users add column nickname text",
+        "insert into users values (10, 'seed')",
+        "alter table users rename column nickname to handle",
+    )
+    walk.filled("insert into users values (1, 'ann')")
+
+    lost = walk.lost("alter table users drop column handle")
+
+    assert lost == ["column public.users.handle (1 values)"]

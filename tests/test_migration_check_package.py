@@ -64,10 +64,10 @@ def test_the_readme_has_a_section_for_the_check_and_names_its_settings() -> None
         assert f"`{name}`" in readme.split("## Settings", 1)[1].split("## Fixtures", 1)[0]
 
 
-def test_the_readme_keeps_the_stairway_among_the_things_it_does_not_do_yet() -> None:
+def test_the_readme_no_longer_lists_the_stairway_among_the_things_it_does_not_do_yet() -> None:
     readme = (ROOT / "README.md").read_text()
     limits = _section(readme, "What it does not do yet")
-    assert "stairway" in limits
+    assert "The stairway of the migration check" not in limits
     assert "A generic migration check (every revision" not in limits
 
 

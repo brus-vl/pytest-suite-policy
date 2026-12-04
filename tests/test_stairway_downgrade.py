@@ -1,0 +1,625 @@
+"""The stairway's judgement of a downgrade: the schema it leaves, the data it drops, the refusals.
+
+A downgrade is undone and compared on three counts. The schema after it has to be the schema before
+the revision (criterion 17). It must not drop a table or column that holds data the check put in
+(19), unless the revision declares it (20). And one that raises is a refusal only when it changed
+nothing and passes once the rows are gone (21-23).
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from alembic_projects import (
+    Rev,
+    about,
+    assert_failed_at,
+    column_rev,
+    data_rev,
+    deviation_lines,
+    failures,
+    probe_rev,
+    refusals_counted,
+    report_lines,
+    run_stairway,
+    sql,
+    stairway_suite,
+    table_rev,
+)
+from postgres_server import databases
+
+pytestmark = pytest.mark.integration
+
+WIDGETS = table_rev(
+    "0001", (), "widgets", "id integer primary key, name text not null", file="0001_widgets.py"
+)
+PLAIN_WIDGETS = Rev(
+    "0001",
+    upgrade=sql("create table widgets (id integer primary key, name text)"),
+    downgrade=sql("drop table widgets"),
+    file="0001_widgets.py",
+)
+
+
+# --- 17: a downgrade that leaves the schema different ---------------------------------------------
+
+
+def test_an_empty_downgrade_of_a_revision_that_created_a_table_fails_with_the_differing_lines(
+    with_urls: pytest.Pytester,
+) -> None:
+    makes = Rev(
+        "makes_gadgets",
+        upgrade=sql("create table gadgets (id integer primary key)"),
+        downgrade="pass",
+        file="0001_gadgets.py",
+    )
+    stairway_suite(with_urls, (makes,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "makes_gadgets", "0001_gadgets.py")
+    assert "gadgets" in text, "the differing lines name what was left"
+
+
+def test_a_downgrade_that_leaves_an_enum_type_behind_fails_naming_it(
+    with_urls: pytest.Pytester,
+) -> None:
+    makes = Rev(
+        "makes_mood",
+        upgrade=sql("create type mood as enum ('happy', 'sad')"),
+        downgrade="pass",
+        file="0001_mood.py",
+    )
+    stairway_suite(with_urls, (makes,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "makes_mood", "0001_mood.py")
+    assert "mood" in text
+
+
+def test_an_empty_downgrade_of_a_revision_that_changes_no_schema_is_legal(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Requirement 16: it has nothing to undo, so an empty body is not a defect."""
+    seeds = data_rev(
+        "0002",
+        ("0001",),
+        "insert into widgets (id, name) values (900001, 'seed') on conflict do nothing",
+    )
+    stairway_suite(with_urls, (WIDGETS, seeds))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+
+
+def test_a_downgrade_that_leaves_the_schema_different_and_drops_data_reports_both(
+    with_urls: pytest.Pytester,
+) -> None:
+    both = Rev(
+        "both_ways",
+        upgrade=(
+            sql("create type mood as enum ('happy', 'sad')")
+            + "\n"
+            + sql("create table widgets (id integer primary key)")
+        ),
+        downgrade=sql("drop table widgets"),
+        file="0001_both.py",
+    )
+    stairway_suite(with_urls, (both,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "both_ways", "0001_both.py")
+    assert "mood" in text, "the type left behind"
+    assert "public.widgets" in text, "the table dropped with the check's row in it"
+
+
+# --- 19: a downgrade that drops what the check put in ---------------------------------------------
+
+
+def test_a_downgrade_that_drops_a_table_holding_the_checks_row_fails_naming_it_and_its_rows(
+    with_urls: pytest.Pytester,
+) -> None:
+    stairway_suite(with_urls, (PLAIN_WIDGETS,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "0001", "0001_widgets.py")
+    assert re.search(r"public\.widgets\s*\(1 rows\)", text), text
+
+
+def test_a_table_the_revision_created_counts_only_what_was_added_after_its_upgrade(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The two seeds are the revision's own to remove; the check's row is not."""
+    seeded = Rev(
+        "seeded_kinds",
+        upgrade=(
+            sql("create table kinds (id serial primary key, label text not null unique)")
+            + "\n"
+            + sql("insert into kinds (label) values ('alpha'), ('beta')")
+        ),
+        downgrade=sql("drop table kinds"),
+        file="0001_kinds.py",
+    )
+    stairway_suite(with_urls, (seeded,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert re.search(r"public\.kinds\s*\(1 rows\)", text), text
+    assert "(3 rows)" not in text
+
+
+def test_a_column_the_revision_added_and_a_downgrade_drops_fails_naming_it_and_its_values(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The generator gives nullable columns values too, so a dropped column is seen to hold some."""
+    drops = Rev(
+        "adds_color",
+        ("0001",),
+        upgrade=sql("alter table widgets add column color text"),
+        downgrade=sql("alter table widgets drop column color"),
+        file="0002_color.py",
+    )
+    stairway_suite(with_urls, (WIDGETS, drops))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "adds_color", "0002_color.py")
+    assert re.search(r"public\.widgets\.color\s*\(1 values\)", text), text
+
+
+LABELLED = table_rev(
+    "0001", (), "widgets", "id integer primary key, label text", file="0001_widgets.py"
+)
+
+
+def test_a_type_change_undone_by_dropping_and_adding_the_column_counts_every_value_it_held(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The schema after the downgrade is the schema before, but the column is another column."""
+    retype = Rev(
+        "retype",
+        ("0001",),
+        upgrade=sql("alter table widgets alter column label type varchar(50)"),
+        downgrade=(
+            sql("alter table widgets drop column label")
+            + "\n"
+            + sql("alter table widgets add column label text")
+        ),
+        file="0002_retype.py",
+    )
+    stairway_suite(with_urls, (LABELLED, retype))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "retype", "0002_retype.py")
+    assert re.search(r"public\.widgets\.label\s*\(2 values\)", text), text
+
+
+def test_a_table_dropped_and_created_again_with_the_same_definition_counts_as_dropped(
+    with_urls: pytest.Pytester,
+) -> None:
+    rebuild = Rev(
+        "rebuild",
+        ("0001",),
+        upgrade=sql("alter table widgets add column extra text"),
+        downgrade=(
+            sql("drop table widgets")
+            + "\n"
+            + sql("create table widgets (id integer primary key, label text)")
+        ),
+        file="0002_rebuild.py",
+    )
+    stairway_suite(with_urls, (LABELLED, rebuild))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "rebuild", "0002_rebuild.py")
+    assert re.search(r"public\.widgets\s*\(2 rows\)", text), text
+
+
+def test_rows_a_revision_moved_into_a_table_it_created_do_not_hide_the_checks_own_row(
+    with_urls: pytest.Pytester,
+) -> None:
+    """``archive`` starts with the row copied from ``events``; the check adds one; both are in it
+    when the downgrade drops it, and only the check's counts."""
+    events = table_rev(
+        "0001", (), "events", "id integer primary key, payload text", file="0001_events.py"
+    )
+    archives = Rev(
+        "archives",
+        ("0001",),
+        upgrade=(
+            sql("create table archive (id integer primary key, payload text)")
+            + "\n"
+            + sql("insert into archive select id, payload from events")
+        ),
+        downgrade=sql("drop table archive"),
+        file="0002_archives.py",
+    )
+    stairway_suite(with_urls, (events, archives))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "archives", "0002_archives.py")
+    assert re.search(r"public\.archive\s*\(1 rows\)", text), text
+    assert "public.archive (2 rows)" not in text
+
+
+def test_a_nullable_self_reference_is_left_null_so_dropping_it_loses_no_data(
+    with_urls: pytest.Pytester,
+) -> None:
+    nodes = table_rev(
+        "0001", (), "nodes", "id integer primary key, label text", file="0001_nodes.py"
+    )
+    parent = Rev(
+        "adds_parent",
+        ("0001",),
+        upgrade=sql("alter table nodes add column parent_id integer references nodes (id)"),
+        downgrade=sql("alter table nodes drop column parent_id"),
+        file="0002_parent.py",
+    )
+    project = stairway_suite(
+        with_urls, (nodes, parent, probe_rev("0003", ("adds_parent",), "nodes"))
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    rows = project.rows("nodes", "0003")[0]
+    assert len(rows) >= 2, "the first revision's row and the one the change added"
+    assert [row["parent_id"] for row in rows] == [None] * len(rows)
+    assert all(row["label"] is not None for row in rows), "other nullable columns do get values"
+
+
+# --- 20: a deliberate drop ------------------------------------------------------------------------
+
+REASON = "rebuilt from the import log"
+
+
+def _destructive(header: str, revision: str = "0001") -> Rev:
+    return Rev(
+        revision,
+        upgrade=PLAIN_WIDGETS.upgrade,
+        downgrade=PLAIN_WIDGETS.downgrade,
+        file="0001_widgets.py",
+        header=header,
+    )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        f'DESTRUCTIVE_DOWNGRADE = "{REASON}"',
+        f'DESTRUCTIVE_DOWNGRADE: str = "{REASON}"',
+    ],
+    ids=["plain assignment", "annotated assignment"],
+)
+def test_a_declared_drop_passes_and_the_report_gives_the_revision_what_it_dropped_and_why(
+    with_urls: pytest.Pytester, header: str
+) -> None:
+    stairway_suite(with_urls, (_destructive(header),))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert result.ret == pytest.ExitCode.OK
+    mine = about(deviation_lines(result), "0001", "public.widgets", REASON)
+    assert len(mine) == 1, report_lines(result)
+
+
+def test_a_revision_that_declares_a_drop_and_drops_nothing_is_reported_as_such(
+    with_urls: pytest.Pytester,
+) -> None:
+    declared = table_rev(
+        "0001",
+        (),
+        "widgets",
+        "id integer primary key",
+        file="0001_widgets.py",
+        header=f'DESTRUCTIVE_DOWNGRADE = "{REASON}"',
+    )
+    stairway_suite(with_urls, (declared,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    mine = about(deviation_lines(result), "0001", REASON)
+    assert len(mine) == 1, report_lines(result)
+    assert "public.widgets" not in mine[0], "it dropped nothing, and the line does not say it did"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        'DESTRUCTIVE_DOWNGRADE = ""',
+        'def declare():\n    DESTRUCTIVE_DOWNGRADE = "rebuilt from the import log"',
+        'class Declared:\n    DESTRUCTIVE_DOWNGRADE = "rebuilt from the import log"',
+        'if True:\n    DESTRUCTIVE_DOWNGRADE = "rebuilt from the import log"',
+        '"""DESTRUCTIVE_DOWNGRADE = "rebuilt from the import log" """',
+    ],
+    ids=["empty string", "inside a function", "inside a class", "inside a condition", "docstring"],
+)
+def test_what_is_not_a_declaration_does_not_excuse_the_drop(
+    with_urls: pytest.Pytester, header: str
+) -> None:
+    stairway_suite(with_urls, (_destructive(header),))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "0001", "0001_widgets.py")
+    assert "public.widgets" in text
+    assert not about(deviation_lines(result), "0001", REASON)
+
+
+def test_two_declarations_in_one_revision_fail_setup_naming_the_file(
+    with_urls: pytest.Pytester,
+) -> None:
+    before = databases()
+    twice = _destructive(f'DESTRUCTIVE_DOWNGRADE = "{REASON}"\nDESTRUCTIVE_DOWNGRADE = "again"')
+    project = stairway_suite(with_urls, (twice,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(errors=1)  # setup failed
+    text = failures(result)
+    assert_failed_at(text, "setup", file="0001_widgets.py")
+    assert project.upgrades() == [], "nothing was upgraded"
+    assert not [name for name in databases() - before if name.endswith("_mig1")]
+
+
+def test_a_declaration_covers_the_whole_revision(with_urls: pytest.Pytester) -> None:
+    """Two tables dropped in one revision: one declaration, one deviation naming both."""
+    two = Rev(
+        "0001",
+        upgrade=(
+            sql("create table widgets (id integer primary key)")
+            + "\n"
+            + sql("create table gadgets (id integer primary key)")
+        ),
+        downgrade=sql("drop table widgets") + "\n" + sql("drop table gadgets"),
+        file="0001_two.py",
+        header=f'DESTRUCTIVE_DOWNGRADE = "{REASON}"',
+    )
+    stairway_suite(with_urls, (two,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    mine = about(deviation_lines(result), "0001", REASON)
+    assert len(mine) == 1, report_lines(result)
+    assert "public.widgets" in mine[0]
+    assert "public.gadgets" in mine[0]
+
+
+# --- 21: a refusal --------------------------------------------------------------------------------
+
+REFUSES_FIRST = Rev(
+    "changes",
+    ("0001",),
+    upgrade=sql("alter table widgets add column color text"),
+    downgrade=(
+        "saw('attempt', 'widgets')\n"
+        "refuse_if('select exists (select 1 from widgets where color is not null)', 'color')\n"
+        + sql("alter table widgets drop column color")
+    ),
+    file="0002_changes.py",
+)
+
+
+def test_a_refusal_removes_the_rows_of_the_last_fill_and_tries_again(
+    with_urls: pytest.Pytester,
+) -> None:
+    project = stairway_suite(with_urls, (WIDGETS, REFUSES_FIRST))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert project.counts("attempt", "changes") == [{"widgets": 2}, {"widgets": 1}], (
+        "the first revision's row and the change's; then the first revision's alone"
+    )
+
+
+REFUSES_ALWAYS_WHILE_ROWS = Rev(
+    "changes",
+    ("0001",),
+    upgrade=sql("alter table widgets add column color text"),
+    downgrade=(
+        "saw('attempt', 'widgets')\n"
+        "refuse_if('select exists (select 1 from widgets)', 'widgets holds rows')\n"
+        + sql("alter table widgets drop column color")
+    ),
+    file="0002_changes.py",
+)
+
+
+def test_when_it_refuses_again_the_revisions_tables_are_emptied_and_the_walk_goes_on(
+    with_urls: pytest.Pytester,
+) -> None:
+    after = data_rev("0003", ("changes",), "select 1", observe=("widgets",))
+    project = stairway_suite(with_urls, (WIDGETS, REFUSES_ALWAYS_WHILE_ROWS, after))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert project.counts("attempt", "changes") == [
+        {"widgets": 2},
+        {"widgets": 1},
+        {"widgets": 0},
+    ]
+    assert all(counts["widgets"] >= 1 for counts in project.counts("before", "0003")), (
+        "the emptied table is filled again, so the next upgrade runs with rows"
+    )
+
+
+def test_emptying_takes_the_tables_whose_keys_point_at_the_revisions_tables_too(
+    with_urls: pytest.Pytester,
+) -> None:
+    shipments = table_rev(
+        "0002",
+        ("0001",),
+        "shipments",
+        "id integer primary key, widget_id integer not null references widgets (id)",
+        file="0002_shipments.py",
+    )
+    changes = Rev(
+        "changes",
+        ("0002",),
+        upgrade=sql("alter table widgets add column color text"),
+        downgrade=(
+            "saw('attempt', 'widgets', 'shipments')\n"
+            "refuse_if('select exists (select 1 from widgets)', 'widgets holds rows')\n"
+            + sql("alter table widgets drop column color")
+        ),
+        file="0003_changes.py",
+    )
+    project = stairway_suite(with_urls, (WIDGETS, shipments, changes))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    attempts = project.counts("attempt", "changes")
+    assert [a["widgets"] for a in attempts] == [2, 1, 0]
+    assert attempts[-1]["shipments"] == 0, "a child row would have kept the parent rows from going"
+
+
+def test_the_report_counts_the_refusals(with_urls: pytest.Pytester) -> None:
+    """Two revisions refuse once each (their rows are there); the third has nothing to refuse."""
+    seeds = data_rev("0003", ("0002",), "select 1")
+    stairway_suite(
+        with_urls,
+        (
+            WIDGETS,
+            column_rev("0002", ("0001",), "widgets", "color", "text", file="0002_color.py"),
+            seeds,
+        ),
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert any(refusals_counted(line, 2) for line in report_lines(result)), report_lines(result)
+
+
+# --- 22: a downgrade that changes something and then raises ---------------------------------------
+
+LEAKS = (
+    "import os\n"
+    "import psycopg\n"
+    "with psycopg.connect(os.environ['DATABASE_URL'], autocommit=True) as other:\n"
+    "    other.execute({statement!r})\n"
+    "raise RuntimeError('refusing after a side effect')"
+)
+
+
+@pytest.mark.parametrize(
+    ("statement", "named"),
+    [
+        ("create table leaked (id integer)", "leaked"),
+        ("insert into widgets (id) values (999999)", "public.widgets"),
+    ],
+    ids=["the schema", "the rows"],
+)
+def test_a_downgrade_that_raises_after_changing_something_fails_saying_what_changed(
+    with_urls: pytest.Pytester, statement: str, named: str
+) -> None:
+    leaky = Rev(
+        "leaky",
+        upgrade=sql("create table widgets (id integer primary key)"),
+        downgrade=LEAKS.format(statement=statement),
+        file="0001_leaky.py",
+    )
+    stairway_suite(with_urls, (leaky,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "leaky", "0001_leaky.py")
+    assert named in text, "what changed before it refused"
+    assert "refusing after a side effect" in text
+
+
+# --- 23: a downgrade that cannot be made to pass --------------------------------------------------
+
+
+def test_a_downgrade_that_still_raises_on_emptied_tables_fails_with_its_error_after_three_tries(
+    with_urls: pytest.Pytester,
+) -> None:
+    stuck = Rev(
+        "stuck",
+        upgrade=sql("create table widgets (id integer primary key)"),
+        downgrade="raise RuntimeError('this cannot be undone')",
+        file="0001_stuck.py",
+    )
+    project = stairway_suite(with_urls, (stuck,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "stuck", "0001_stuck.py")
+    assert "this cannot be undone" in text
+    assert len(project.downgrades("stuck")) == 3, "as it was, after the rows, after the tables"
+
+
+def test_a_revision_without_a_downgrade_function_fails_before_any_attempt(
+    with_urls: pytest.Pytester,
+) -> None:
+    bare = Rev(
+        "bare_upgrade",
+        upgrade=sql("create table widgets (id integer primary key)"),
+        no_downgrade=True,
+        file="0001_bare.py",
+    )
+    project = stairway_suite(with_urls, (bare,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "bare_upgrade", "0001_bare.py")
+    assert re.search(
+        r"\bno\b[^\n]{0,60}\bdowngrade|downgrade[^\n]{0,40}\b(?:missing|not defined)", text
+    ), text
+    assert "AttributeError" not in text, "it was not attempted"
+    assert len(project.events("upgrade", "bare_upgrade")) == 1
+
+
+def test_a_downgrade_that_does_nothing_is_legal_for_a_data_only_revision_that_follows_a_chain(
+    with_urls: pytest.Pytester,
+) -> None:
+    rows = data_rev(
+        "0002",
+        ("0001",),
+        "insert into widgets (id, name) values (900002, 'x') on conflict do nothing",
+    )
+    stairway_suite(with_urls, (WIDGETS, rows))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)

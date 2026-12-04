@@ -14,6 +14,7 @@ import pytest
 from alembic_projects import (
     ADD_COLOR,
     CREATE_WIDGETS,
+    WITHOUT_STAIRWAY,
     check_deviations,
     collected,
     make_suite,
@@ -169,7 +170,7 @@ def test_deselecting_the_migration_kind_deselects_the_check(
 
     result = without_database.runpytest_subprocess("-m", "not migration")
 
-    result.assert_outcomes(passed=1, deselected=2)
+    result.assert_outcomes(passed=1, deselected=3)
     assert result.ret == pytest.ExitCode.OK
 
 
@@ -249,7 +250,7 @@ def test_a_configuration_in_a_subfolder_resolves_its_script_location_from_the_ro
     assert {"one_head", "models_match"} <= set(_names(ids, "db/alembic.ini"))
     assert _check_ids(ids, "alembic.ini") == []
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK
 

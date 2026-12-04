@@ -6,10 +6,13 @@ requirement itself.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 
 import pytest
 from postgres_server import BASE, BASE_NAME, SERVER, databases, execute, stack
+
+from suite_policy.database import DatabaseUrl
 
 pytest_plugins = ["pytester"]
 
@@ -88,3 +91,14 @@ def with_urls(with_base: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> py
     """
     monkeypatch.setenv("DATABASE_URL", "postgresql:///developer_database")
     return with_base
+
+
+@pytest.fixture
+def scratch(server: None) -> Iterator[DatabaseUrl]:
+    """An empty database of the test's own, for the tests that read or fill one directly."""
+    name = f"suite_policy_scratch_{uuid.uuid4().hex}"
+    execute(f'CREATE DATABASE "{name}"')
+    try:
+        yield DatabaseUrl(BASE).with_name(name)
+    finally:
+        execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

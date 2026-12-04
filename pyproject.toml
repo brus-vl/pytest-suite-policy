@@ -43,6 +43,7 @@ suite_policy_hang = "suite_policy.hang"
 suite_policy_hermetic = "suite_policy.hermetic"
 suite_policy_races = "suite_policy.races"
 suite_policy_channels = "suite_policy.channels"
+suite_policy_migration_check = "suite_policy.migration_check"
 
 [dependency-groups]
 dev = [

@@ -23,6 +23,7 @@ touch a database works without either.
   - [Skips and retries](#skips-and-retries)
   - [Time budgets and hangs](#time-budgets-and-hangs)
   - [The checkout's own stack](#the-checkouts-own-stack)
+  - [The migration check](#the-migration-check)
 - [The report](#the-report)
 - [Settings](#settings)
 - [Fixtures](#fixtures)
@@ -36,7 +37,7 @@ touch a database works without either.
 
 ```toml
 [dependency-groups]
-dev = ["pytest-suite-policy[sqlalchemy]>=0.6,<0.7"]
+dev = ["pytest-suite-policy[sqlalchemy]>=0.7,<0.8"]
 
 [tool.pytest.ini_options]
 strict = true
@@ -46,10 +47,10 @@ suite_env_prefixes = ["MYAPP_"]
 ```
 
 The `postgres` extra brings psycopg 3, enough for a database per process; `sqlalchemy` adds SQLAlchemy 2 for the
-transaction fixtures. To use a version that is not on PyPI yet, pin a tag of this repository:
+transaction fixtures; `alembic` adds Alembic for [the migration check](#the-migration-check). To use a version that is not on PyPI yet, pin a tag of this repository:
 
 ```toml
-dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.6.0"]
+dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.7.0"]
 ```
 
 It needs Python 3.12 or later and pytest 9 or later. The hard limit on hanging tests needs `SIGALRM`, so it is
@@ -249,6 +250,56 @@ data in memory; and let the health check answer as soon as the server is ready. 
 [`compose.yaml`](compose.yaml) is a complete example. `suite_stack_server = false` switches the check off while a
 product's tests move to a stack, and the report says so.
 
+### The migration check
+
+A product's own migration tests usually check the revisions someone remembered to test. The migration check runs
+the whole Alembic chain the way production runs it, through the product's own `env.py`, and needs no test code.
+It is off by default; a product turns it on with the `alembic` extra and
+
+```toml
+[tool.pytest.ini_options]
+suite_migration_check = "alembic"
+suite_alembic_config = "alembic.ini"  # the default, relative to the rootdir
+```
+
+The Alembic configuration file is then collected as a test file holding two tests of the `migration` kind:
+
+- **`one_head`** — the chain has exactly one head. Two heads mean two branches nobody merged, and
+  `alembic upgrade head` refuses them on deploy. An empty chain fails too.
+- **`models_match`** — every revision is applied, in order, to a fresh empty database, and Alembic's comparison of
+  the product's `target_metadata` with that database finds nothing, as `alembic check` does. A model changed
+  without a revision, or a revision that builds something the models do not hold, fails here.
+  `suite_migration_compare = false` leaves this test out, for a product whose `env.py` has no `target_metadata`;
+  the report prints that as a deviation.
+
+A run without arguments (from `testpaths`, or from the rootdir when there are none) collects the file next to the
+suite's own tests, under xdist too; `pytest alembic.ini` runs the check alone, and a run that names other paths does
+not collect it. A failure names its step — `setup`, `upgrade` or `comparison` — with the error Alembic or the
+database gave; a failed upgrade names the revision and its file. The package's own code is left out of it.
+
+How it runs:
+
+- **In a process of its own.** Reading the chain imports the revision modules, and they may import product code
+  that reads a database URL at import. So Alembic runs only in a runner process started for the test, with the
+  working directory at the rootdir. Its environment is the test process's, except that every set variable of
+  `suite_database_env` and `SUITE_POLICY_MIGRATION_URL` name the check's database, `sqlalchemy.url` is set to the
+  same URL, and `PGOPTIONS` gets `-c lock_timeout=<suite_lock_timeout>`.
+- **In a database of its own.** `models_match` creates a database next to the source database, named like the
+  process's own with `_mig2` at the end, and drops it in teardown, whatever the outcome. The stale cleanup
+  recognises it by the same age rule.
+- **Every command proves where it landed.** Before the first migration step, and before the comparison, the
+  runner asks the migration connection for `current_database()`. If it is not the check's database — say, the
+  product's `conftest.py` copied the process's URL into a variable the package does not redirect — the test fails
+  before any step runs there, naming both databases and the setting to list the variable in.
+- **Under its own budget.** The budget of `models_match` is the `migration` budget times the number of revisions.
+  A run that has been going so long that this test could outlive `suite_database_stale_hours` fails its setup,
+  since another run's stale cleanup could drop the database while it works.
+
+The report prints a deviation when the configuration file is there and the check is off, when `models_match` is
+left out, and when `migration` is not in `suite_required_kinds`, since then a skipped test of the check does not
+fail CI. A run with the check on refuses a value other than `alembic`, a configuration file that does not exist, a
+`suite_kinds` without `migration`, and a missing Alembic or SQLAlchemy.
+
 ## The report
 
 Every run ends with a `suite policy` section: tests, call time and setup time per kind, the slowest test of each,
@@ -289,6 +340,9 @@ matches the rules above.
 | `suite_timezone` | `Pacific/Chatham`; `UTC` or another zone is a stated choice the report prints |
 | `suite_locale` | `C.UTF-8` |
 | `suite_hang_factor` | `10`: the hard limit of a phase is its budget times this, never under 30 s; at least 1 |
+| `suite_migration_check` | empty: the migration check is off; `alembic` turns it on |
+| `suite_alembic_config` | `alembic.ini`: the Alembic configuration file the check reads, relative to the rootdir |
+| `suite_migration_compare` | `true`; `false` leaves `models_match` out, and the report says so |
 
 Environment variables the package reads: `SUITE_BUDGET_FACTOR` multiplies every budget; `SUITE_POLICY_PG_BIN`
 names the directory with `initdb` and `pg_ctl` when `pg_config` is not on the path.
@@ -371,8 +425,14 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
 - A `database` test that commits through the product's own fixture rather than the package's is not caught.
 - Async SQLAlchemy fixtures; the product builds them on `suite_database_url`.
 - Network failures in recorded answers (a body that trickles, a body cut short, a dropped connection).
-- A generic migration check (every revision upgrades its predecessor with rows in it), coverage floors and
-  mutation sampling.
+- The stairway of the migration check: every revision upgraded with rows in the tables, downgraded, and upgraded
+  again, the schema compared after each step.
+- Coverage floors and mutation sampling.
+- The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
+  migrations on an async engine has not been tried. Alembic 1.19 is the oldest version it supports; a version
+  without the step API it uses fails the check's setup with the installed version.
+- What a product's `env.py` does before Alembic hands it the migration connection — Alembic creates its version
+  table there — is outside the check's guard.
 - A product's settings that read `.env` themselves while the tests run: the variables are removed, the file is
   not.
 - `PGTZ` reaches libpq clients (psycopg); asyncpg ignores it, and its connections need the zone set by the

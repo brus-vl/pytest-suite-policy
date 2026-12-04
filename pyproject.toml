@@ -1,6 +1,6 @@
 [project]
 name = "pytest-suite-policy"
-version = "0.6.0"
+version = "0.7.0"
 description = "A test methodology held by pytest: seven kinds of tests, a PostgreSQL database per process from a migrated template, rolled-back and committed fixtures, reference data checks, recorded providers, no network, no real waiting, time budgets."
 readme = "README.md"
 license = "Apache-2.0"

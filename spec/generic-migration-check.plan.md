@@ -561,7 +561,7 @@ Rejected options:
 | D5 | A hang in `models_match` | `runtest` lets the hang guard's interruption end the call quietly, so the report shows the guard's message naming the test and the limit, not a traceback through the runner | the hang message is the one that says what to do | the default traceback through `alembic_runner` | remove the `except hang.TestHung` in `ModelsMatch.runtest` | technical | |
 | D6 | The text for two heads and for an empty chain | names the heads and the configuration file and says to join them with a merge revision (`alembic merge heads`); an empty chain says there is nothing to check | the fix is the command a developer runs next | the bare count | change `OneHead.runtest` | technical | |
 | D7 | What the newest-Alembic CI job runs | the tests of the migration check only, on Python 3.13, after `uv pip install --upgrade alembic` past the lock | only these tests reach Alembic; the rest of the suite does not change with its version | the whole suite once more | widen the job's `pytest` line | technical | |
-| D8 | What the README says about an async `env.py` | "has not been tried" under "What it does not do yet"; no async variant in the tests | the products in mind write `env.py` synchronous (approval note); a claim of support would be untested | claim support | add a test with an async `env.py` and drop the line | technical | |
+| D8 | What the README says about an async `env.py` | "has not been tried" under "What it does not do yet"; no async variant in the tests | the products the check is built for write `env.py` synchronous; a claim of support would be untested | claim support | add a test with an async `env.py` and drop the line | technical | |
 
 ## Out of scope
 

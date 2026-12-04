@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 — unreleased
+
+- The generic migration check, first part. With `suite_migration_check = alembic` the Alembic configuration file
+  (`suite_alembic_config`, `alembic.ini` by default) is collected as two tests of the `migration` kind: `one_head`
+  (the chain has one head) and `models_match` (every revision applied to a fresh database of the check's own, then
+  Alembic's comparison with the product's `target_metadata` finds nothing; `suite_migration_compare = false` leaves
+  it out). Alembic runs in a process of its own, and every command checks it landed in the check's database. The
+  `alembic` extra brings Alembic 1.19 or later. Off by default; a product with an `alembic.ini` and the check off
+  sees a deviation in the report.
+- The stale cleanup also recognises the check's databases (`…_mig2`).
+
 ## 0.6.0 — unreleased
 
 The first release from this repository. Versions up to 0.5.0 were developed and installed from another

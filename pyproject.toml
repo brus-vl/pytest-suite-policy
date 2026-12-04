@@ -1,6 +1,6 @@
 [project]
 name = "pytest-suite-policy"
-version = "0.6.0"
+version = "0.7.0"
 description = "A test methodology held by pytest: seven kinds of tests, a PostgreSQL database per process from a migrated template, rolled-back and committed fixtures, reference data checks, recorded providers, no network, no real waiting, time budgets."
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,6 +30,7 @@ Changelog = "https://github.com/brus-vl/pytest-suite-policy/blob/main/CHANGELOG.
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]
 sqlalchemy = ["psycopg[binary]>=3.1", "sqlalchemy>=2.0"]
+alembic = ["psycopg[binary]>=3.1", "sqlalchemy>=2.0", "alembic>=1.19"]
 
 [project.entry-points.pytest11]
 suite_policy = "suite_policy.plugin"
@@ -42,12 +43,14 @@ suite_policy_hang = "suite_policy.hang"
 suite_policy_hermetic = "suite_policy.hermetic"
 suite_policy_races = "suite_policy.races"
 suite_policy_channels = "suite_policy.channels"
+suite_policy_migration_check = "suite_policy.migration_check"
 
 [dependency-groups]
 dev = [
     "psycopg[binary]>=3.1",
     "pytest-xdist>=3.6",
     "sqlalchemy>=2.0",
+    "alembic>=1.19",
     "ruff>=0.8",
     "mypy>=1.13",
 ]

@@ -54,3 +54,37 @@ jobs:
       - name: Remove the stack
         if: always()
         run: docker compose down -v
+
+  alembic-versions:
+    # The migration check uses Alembic's step API, which is not its documented command surface:
+    # the supported versions are the ones CI runs — the oldest the extra allows, the locked one
+    # (the tests job) and the newest release.
+    name: Migration check (Alembic ${{ matrix.alembic }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        alembic: ["1.19", "newest"]
+    env:
+      COMPOSE_PROJECT_NAME: pytest-suite-policy
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - name: Start the stack's PostgreSQL
+        run: docker compose up -d --wait postgres
+      - name: Point the suite at the stack
+        run: |
+          port=$(docker compose port postgres 5432 | cut -d: -f2)
+          echo "SUITE_POLICY_SERVER_URL=postgresql://postgres@127.0.0.1:${port}/postgres" >> "$GITHUB_ENV"
+      - run: uv sync --frozen
+      - name: Install Alembic ${{ matrix.alembic }} in place of the locked one
+        run: |
+          if [ "${{ matrix.alembic }}" = newest ]; then spec=alembic; else spec="alembic~=${{ matrix.alembic }}.0"; fi
+          uv pip install --upgrade "$spec"
+          uv run --no-sync python -c "import alembic; print(alembic.__version__)"
+      - run: uv run --no-sync pytest -p no:cacheprovider tests/test_migration_check_*.py
+      - name: Remove the stack
+        if: always()
+        run: docker compose down -v

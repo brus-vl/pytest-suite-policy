@@ -42,6 +42,8 @@ class RunState:
     ci: bool
     exits: ExitStack = field(default_factory=ExitStack)
     database_url: database.DatabaseUrl | None = None
+    # The source database URL as the product gave it, on every process that has a test database.
+    base_url: database.DatabaseUrl | None = None
     template_url: database.DatabaseUrl | None = None
     noise: bool = False
     reference_photo: dict[str, Counter[int]] | None = None

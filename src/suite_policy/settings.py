@@ -57,6 +57,7 @@ DEFAULT_DATABASE_ENV = ("TEST_DATABASE_URL", "DATABASE_URL")
 DEFAULT_STALE_HOURS = 6.0
 DEFAULT_LOCK_TIMEOUT = "5s"
 DEFAULT_HANG_FACTOR = 10.0
+DEFAULT_ALEMBIC_CONFIG = "alembic.ini"
 
 BUDGET_FACTOR_ENV = "SUITE_BUDGET_FACTOR"
 NO_MIGRATIONS = "none"
@@ -114,6 +115,20 @@ def add_ini(parser: pytest.Parser) -> None:
         "required with a test database, `none` for a product without migrations",
         "",
     )
+    text(
+        "suite_migration_check",
+        "The generic migration check: `alembic` turns it on; empty (the default) leaves it off",
+        "",
+    )
+    text(
+        "suite_alembic_config",
+        "The Alembic configuration file the migration check reads, relative to the rootdir",
+        DEFAULT_ALEMBIC_CONFIG,
+    )
+    flag(
+        "suite_migration_compare",
+        "The migration check compares the product's models with the migrated schema",
+    )
     text("suite_lock_timeout", "lock_timeout of the package's connections", DEFAULT_LOCK_TIMEOUT)
     text(
         "suite_hang_factor",
@@ -148,6 +163,9 @@ class Settings:
     migration_sources: tuple[str, ...]
     lock_timeout: str
     hang_factor: float
+    migration_check: str
+    alembic_config: str
+    migration_compare: bool
 
     @property
     def migrate_command(self) -> str:
@@ -246,4 +264,7 @@ def read(config: pytest.Config) -> Settings:
         migration_sources=_lines(config, "suite_migration_sources", ()),
         lock_timeout=str(config.getini("suite_lock_timeout")).strip() or DEFAULT_LOCK_TIMEOUT,
         hang_factor=_hang_factor(config),
+        migration_check=str(config.getini("suite_migration_check")).strip(),
+        alembic_config=str(config.getini("suite_alembic_config")).strip() or DEFAULT_ALEMBIC_CONFIG,
+        migration_compare=bool(config.getini("suite_migration_compare")),
     )

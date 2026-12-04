@@ -17,7 +17,17 @@ from pathlib import Path
 
 import pytest
 
-from suite_policy import channels, database, hang, hermetic, hooks, kinds, network, reference
+from suite_policy import (
+    channels,
+    database,
+    hang,
+    hermetic,
+    hooks,
+    kinds,
+    migration_check,
+    network,
+    reference,
+)
 from suite_policy.footprint import FOOTPRINT_PROPERTY, short
 from suite_policy.run import (
     KIND,
@@ -175,6 +185,7 @@ def _set_up_database(config: pytest.Config, settings: Settings, state: RunState)
             "no migrations at all writes `suite_migrate = none`, and the report says so."
         )
     base = database.DatabaseUrl(raw)
+    state.base_url = base
     try:
         _create_database(config, settings, state, base)
     except (
@@ -435,6 +446,7 @@ def _summary_lines(state: RunState, settings: Settings, config: pytest.Config) -
     )
     yield from hermetic.summary_lines(config)
     yield from channels.summary_lines(config)
+    yield from migration_check.summary_lines(config)
     if state.database_url is not None or (state.role == "controller" and state.stale_checked):
         yield f"database per process from {state.database_source}, run {state.run}"
         if state.stack:

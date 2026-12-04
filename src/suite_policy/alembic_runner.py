@@ -122,20 +122,26 @@ class _Tail:
         self._thread.start()
 
     def _drain(self, stream: IO[bytes]) -> None:
-        for raw in iter(stream.readline, b""):
-            line = raw.decode("utf-8", "replace").rstrip("\n")
+        """Read until the end of the pipe, then close it. Only this thread closes it: a process the
+        product started may hold the pipe past the runner's end, and closing it from another thread
+        would wait, uninterruptibly, for the read this thread is blocked in."""
+        try:
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                with self._changed:
+                    if _MARK in line:
+                        before, _, number = line.partition(_MARK)
+                        if before:
+                            self._append(before)
+                        self._answered = max(self._answered, int(number.strip() or 0))
+                        self._changed.notify_all()
+                        continue
+                    self._append(line)
+        finally:
+            stream.close()
             with self._changed:
-                if _MARK in line:
-                    before, _, number = line.partition(_MARK)
-                    if before:
-                        self._append(before)
-                    self._answered = max(self._answered, int(number.strip() or 0))
-                    self._changed.notify_all()
-                    continue
-                self._append(line)
-        with self._changed:
-            self._ended = True
-            self._changed.notify_all()
+                self._ended = True
+                self._changed.notify_all()
 
     def _append(self, line: str) -> None:
         self._count += 1
@@ -275,10 +281,10 @@ class AlembicProcess:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        # Standard error is closed by the thread that drains it, once nothing holds it open.
         self._tail.wait_for_end()
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
+        if process.stdout is not None:
+            process.stdout.close()
 
     def __enter__(self) -> AlembicProcess:
         return self

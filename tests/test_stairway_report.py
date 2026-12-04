@@ -26,6 +26,7 @@ from alembic_projects import (
     data_rev,
     deviation_lines,
     failures,
+    hook_conftest,
     make_suite,
     report_lines,
     run_stairway,
@@ -359,6 +360,39 @@ def test_an_interrupted_stairway_still_prints_the_summary_and_the_deviations_rec
     (line,) = summary_lines_of(result)
     assert re.search(r"\b1\s*(?:of|/|out of)\s*3\b", line), "only the revision that finished"
     assert len(about(deviation_lines(result), "0001", "kept for the report")) == 1
+
+
+HOOK_HANGS = SHORT_HANG + hook_conftest(
+    'if revision == "0002":\n    time.sleep(300)\nreturn None', prelude="import time"
+)
+
+
+def test_a_hook_that_outlives_the_hard_limit_ends_the_walk_with_where_it_was_not_as_a_hook_error(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The guard's interruption lands inside the hook, in the test's own process: it is the walk
+    that was interrupted, in step ``rows`` of the second revision."""
+    chain = (
+        table_rev("0001", (), "widgets", "id integer primary key", file="0001_widgets.py"),
+        table_rev("0002", ("0001",), "gadgets", "id integer primary key", file="0002_gadgets.py"),
+        data_rev("0003", ("0002",), "select 1", file="0003_after.py"),
+    )
+    project = stairway_suite(with_urls, chain, HANG_SETTINGS, conftest=HOOK_HANGS)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert re.search(r"\bstep rows\b", text), "the step in progress"
+    assert "0002" in text, "the revision in progress"
+    assert re.search(r"\b0001\b[^\n]{0,60}?\d+(?:\.\d+)?\s*s\b", text), "the one finished, timed"
+    assert "0003" in text, "the one not checked"
+    assert "ran past its hard limit" in text, "followed by the guard's own message"
+    (line,) = summary_lines_of(result)
+    assert re.search(r"\b1\s*(?:of|/|out of)\s*3\b", line), line
+    runner = project.events("upgrade", "0002")[0]
+    assert runner.database not in databases(), "the walk's database is dropped"
+    assert _is_gone(runner.pid), "and the runner is not left running"
 
 
 # --- 34: revisions released before downgrades were required ---------------------------------------

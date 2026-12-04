@@ -10,6 +10,7 @@ leaves what it names in ``depends_on`` applied. Every reply names Alembic's vers
 
 from __future__ import annotations
 
+import py_compile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,7 +18,9 @@ from pathlib import Path
 import psycopg
 import pytest
 from alembic_projects import (
+    CREATES_THE_FIRST_SCHEMA,
     CUSTOM_VERSION_ENV,
+    SEARCH_PATH_ENV,
     Project,
     Rev,
     build_project,
@@ -286,6 +289,105 @@ def test_the_version_table_is_named_with_the_schema_and_the_name_env_gives_it(
     assert applied.version_table == "meta.schema_history"
     assert undone.version_table == "meta.schema_history"
     assert _versions(check_url, "meta.schema_history") == set()
+
+
+def test_the_replies_name_the_schema_alembics_table_is_in_when_a_revision_creates_the_first_one(
+    tmp_path: Path, check_url: DatabaseUrl
+) -> None:
+    project = build_project(tmp_path, (CREATES_THE_FIRST_SCHEMA,), models=None, env=SEARCH_PATH_ENV)
+
+    with _start(project, check_url) as process:
+        empty = process.apply([])
+        applied = process.apply(["0001"])
+        assert _versions(check_url, "public.alembic_version") == {"0001"}, "it is there"
+        compared = process.check()
+        undone = process.undo("0001")
+
+    assert empty.version_table == "public.alembic_version"
+    assert applied.version_table == "public.alembic_version"
+    assert compared.version_table == "public.alembic_version"
+    assert undone.version_table == "public.alembic_version"
+    assert _versions(check_url, "public.alembic_version") == set()
+
+
+# --- the marker, read from a source in its own encoding or from a revision without one ------------
+
+MARKED = 'DESTRUCTIVE_DOWNGRADE = "{reason}"'
+
+
+def _marked_chain(reason: str) -> tuple[Rev, ...]:
+    return (
+        table_rev(
+            "marked",
+            (),
+            "marked",
+            "id integer primary key",
+            header=MARKED.format(reason=reason),
+            file="0001_marked.py",
+        ),
+        table_rev("plain", ("marked",), "plains", "id integer primary key", file="0002_plain.py"),
+    )
+
+
+def _declare_encoding(project: Project, filename: str, encoding: str) -> None:
+    """Rewrite a revision file in ``encoding``, with the line PEP 263 reads it by."""
+    path = project.root / "migrations" / "versions" / filename
+    text = f"# -*- coding: {encoding} -*-\n" + path.read_text(encoding="utf-8")
+    path.write_bytes(text.encode(encoding))
+
+
+def _ship_without_source(project: Project, filename: str) -> None:
+    """Leave only the compiled file of a revision, where Alembic looks when ``sourceless`` is on."""
+    source = project.root / "migrations" / "versions" / filename
+    py_compile.compile(str(source), cfile=str(source.with_suffix(".pyc")), doraise=True)
+    source.unlink()
+
+
+NON_UTF8 = [
+    ("latin-1", "the caf\u00e9 ledger is archived elsewhere"),
+    ("iso-8859-15", "the ledger of 5 \u20ac and more is archived elsewhere"),
+]
+
+
+@pytest.mark.parametrize(("encoding", "reason"), NON_UTF8, ids=[name for name, _ in NON_UTF8])
+def test_a_marker_in_a_source_that_declares_another_encoding_is_read_with_its_reason(
+    tmp_path: Path, encoding: str, reason: str
+) -> None:
+    project = build_project(tmp_path, _marked_chain(reason), models=None)
+    _declare_encoding(project, "0001_marked.py", encoding)
+    with pytest.raises(UnicodeDecodeError):
+        (tmp_path / "migrations" / "versions" / "0001_marked.py").read_text(encoding="utf-8")
+
+    in_process = read_chain(project.config_path, tmp_path)
+    with _start(project, None) as process:
+        by_runner = process.chain()
+
+    for chain in (in_process, by_runner):
+        found = {revision.id: revision for revision in chain.revisions}
+        assert found["marked"].deliberate == reason
+        assert found["plain"].deliberate is None
+
+
+def test_a_revision_shipped_without_source_declares_the_reason_through_the_module_attribute(
+    tmp_path: Path,
+) -> None:
+    reason = "the audit trail before this revision is archived elsewhere"
+    project = build_project(
+        tmp_path, _marked_chain(reason), models=None, ini_extra="sourceless = true\n"
+    )
+    _ship_without_source(project, "0001_marked.py")
+    assert not (tmp_path / "migrations" / "versions" / "0001_marked.py").exists()
+
+    in_process = read_chain(project.config_path, tmp_path)
+    with _start(project, None) as process:
+        by_runner = process.chain()
+
+    for chain in (in_process, by_runner):
+        found = {revision.id: revision for revision in chain.revisions}
+        assert set(found) == {"marked", "plain"}, "the chain is read as a whole"
+        assert found["marked"].deliberate == reason
+        assert found["marked"].has_downgrade
+        assert found["plain"].deliberate is None
 
 
 # --- the chain's new fields -----------------------------------------------------------------------

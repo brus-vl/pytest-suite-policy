@@ -15,7 +15,9 @@ import json
 
 import pytest
 from alembic_projects import (
+    CREATES_THE_FIRST_SCHEMA,
     CUSTOM_VERSION_ENV,
+    SEARCH_PATH_ENV,
     Rev,
     assert_failed_at,
     column_rev,
@@ -294,6 +296,22 @@ def test_the_version_table_gets_no_row_wherever_env_puts_it(
     assert found == [[{"version_num": "0002"}]] * 2, "only what Alembic wrote"
 
 
+def test_a_revision_that_creates_the_first_schema_of_the_search_path_leaves_the_version_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    """``env.py`` puts ``app`` first in the search path and no schema on the version table: the
+    revision creates ``app`` and the connection's current schema becomes it, but Alembic's table
+    stays in ``public`` and the walk must go on reading it there."""
+    chain = (CREATES_THE_FIRST_SCHEMA, probe_rev("0002", ("0001",), "public.alembic_version"))
+    project = stairway_suite(with_urls, chain, env=SEARCH_PATH_ENV)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    found = project.rows("public.alembic_version", "0002")
+    assert found == [[{"version_num": "0001"}]] * 2, "upgraded, undone and upgraded again"
+
+
 # --- 24: a cycle of keys --------------------------------------------------------------------------
 
 CYCLE = Rev(
@@ -560,6 +578,32 @@ def test_an_empty_list_from_the_hook_fails_the_rows_step_naming_the_table(
         with_urls,
         (WIDGETS,),
         conftest=hook_conftest('return [] if table == "public.widgets" else None'),
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0001", "0001_widgets.py")
+    assert "public.widgets" in text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        'raise ValueError("the hook is broken")',
+        'return ["not a mapping"]',
+        'return [{"no_such_column": 1}]',
+    ],
+    ids=["an exception", "rows that are not mappings", "a column the table does not have"],
+)
+def test_a_hook_that_raises_or_gives_what_is_not_rows_fails_the_rows_step_naming_the_table(
+    with_urls: pytest.Pytester, answer: str
+) -> None:
+    stairway_suite(
+        with_urls,
+        (WIDGETS,),
+        conftest=hook_conftest(f'if table == "public.widgets":\n    {answer}\nreturn None'),
     )
 
     result = run_stairway(with_urls)

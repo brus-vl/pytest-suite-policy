@@ -8,7 +8,7 @@ or two, so a failure names the rule that broke.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import psycopg
 import pytest
@@ -354,6 +354,40 @@ def test_a_cycle_of_non_null_keys_nobody_closes_cannot_be_filled(
     assert caught.value.table in {"public.a", "public.b"}
 
 
+def test_generated_numbers_start_above_the_small_keys_a_product_seeds(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    """Lookup tables get explicit keys 1, 2, …; a generated key must not collide with them."""
+    _run(
+        connection,
+        "create table counted (id integer primary key, big bigint, small smallint, plain integer)",
+    )
+
+    _generator().fill(connection, "0001", ["public.counted"])
+
+    ((identifier, big, small, plain),) = _rows(scratch, "select id, big, small, plain from counted")
+    assert min(int(str(identifier)), int(str(big)), int(str(plain))) >= 1_000_000
+    assert int(str(small)) >= 10_000
+
+
+def test_smallint_values_never_overflow_however_long_the_walk(
+    connection: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The counter is shared by every column and every fill, so a long chain of tables with
+    narrow columns takes it past the largest smallint: the values wrap round, not overflow."""
+    columns = ", ".join(f"s{number} smallint" for number in range(60))
+    _run(connection, f"create table narrow (id integer primary key, {columns})")
+    generator = _generator()
+
+    for fill in range(800):
+        generator.fill(connection, f"{fill:04d}", ["public.narrow"])
+        _run(connection, "delete from narrow")
+
+    generator.fill(connection, "last", ["public.narrow"])
+    (count,) = connection.execute("select count(*) from narrow").fetchone() or (0,)
+    assert count == 1
+
+
 # --- the hook -------------------------------------------------------------------------------------
 
 
@@ -464,6 +498,46 @@ def test_a_hook_that_closes_a_cycle_of_deferrable_keys_lets_it_be_filled(
 
     assert _count(scratch, "a") == 1
     assert _count(scratch, "b") == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda: (_ for _ in ()).throw(ValueError("the hook is broken")),
+        lambda: ["not a mapping"],
+        lambda: [{"no_such_column": 1}],
+    ],
+    ids=["an exception", "rows that are not mappings", "a column the table does not have"],
+)
+def test_a_hook_that_raises_or_gives_what_is_not_rows_fails_the_fill_naming_the_table(
+    scratch: DatabaseUrl,
+    connection: psycopg.Connection[tuple[object, ...]],
+    answer: Callable[[], Rows],
+) -> None:
+    _run(connection, "create table roots (id integer primary key, name text)")
+
+    with pytest.raises(CannotFill, match="roots") as raised:
+        _generator(lambda revision, table, serial: answer()).fill(
+            connection, "0001", ["public.roots"]
+        )
+
+    assert raised.value.table == "public.roots"
+    assert _count(scratch, "roots") == 0
+
+
+@pytest.mark.parametrize("column_type", ["jsonb", "json"])
+def test_a_mapping_the_hook_gives_for_a_json_column_is_sent_as_json(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]], column_type: str
+) -> None:
+    _run(connection, f"create table docs (id integer primary key, payload {column_type})")
+    document = {"name": "given", "tags": ["a", "b"], "nested": {"n": 1}}
+
+    _generator(lambda revision, table, serial: [{"payload": document}]).fill(
+        connection, "0001", ["public.docs"]
+    )
+
+    ((payload,),) = _rows(scratch, "select payload from docs")
+    assert payload == document
 
 
 # --- a one-to-one key -----------------------------------------------------------------------------

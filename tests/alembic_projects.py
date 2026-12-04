@@ -811,6 +811,26 @@ CUSTOM_VERSION_ENV = env_source(
     configure='version_table="schema_history", version_table_schema="meta"',
 )
 
+# env.py names a search path whose first schema a revision creates later. Alembic's table is made
+# before that, so it is in the next schema of the path, ``public``, and stays there: the schema the
+# connection holds by default (``current_schema()``) changes with the revision, the table does not.
+SEARCH_PATH_ENV = env_source(
+    models=False,
+    connected="connection.exec_driver_sql('set search_path to app, public')\nconnection.commit()",
+)
+CREATES_THE_FIRST_SCHEMA = Rev(
+    "0001",
+    upgrade=sql("create schema app") + "\n" + sql("create table items (id integer primary key)"),
+    downgrade=(
+        refusing_rows("app.items")
+        + "\n"
+        + sql("drop table app.items")
+        + "\n"
+        + sql("drop schema app")
+    ),
+    file="0001_app.py",
+)
+
 STAIRWAY = "alembic.ini::stairway"
 # Leaves the stairway out of a run: the tests of the first part ask about the other two tests.
 WITHOUT_STAIRWAY = ("-k", "not stairway")

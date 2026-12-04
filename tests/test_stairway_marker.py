@@ -12,7 +12,7 @@ from suite_policy.alembic_chain import DELIBERATE_MARK, ChainUnreadable, deliber
 
 pytestmark = pytest.mark.unit
 
-REASON_TEXT = "rebuilt from the bank's statements"
+REASON_TEXT = "the audit trail before this revision is archived elsewhere"
 
 
 @pytest.mark.parametrize(

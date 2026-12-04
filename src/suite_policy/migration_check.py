@@ -184,6 +184,9 @@ class _CheckItem(pytest.Item):
         try:
             if runner is not None:
                 runner.close()
+        except hang.TestHung:
+            # The hang guard fails the phase with its own message once it returns.
+            pass
         finally:
             if created is not None:
                 database.drop_own_database(created)

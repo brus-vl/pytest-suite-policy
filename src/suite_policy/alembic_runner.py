@@ -273,18 +273,22 @@ class AlembicProcess:
         except OSError:
             pass
         try:
-            process.wait(2)
-        except subprocess.TimeoutExpired:
-            process.terminate()
             try:
-                process.wait(5)
+                process.wait(2)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        # Standard error is closed by the thread that drains it, once nothing holds it open.
-        self._tail.wait_for_end()
-        if process.stdout is not None:
-            process.stdout.close()
+                process.terminate()
+                try:
+                    process.wait(5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            # Standard error is closed by the thread that drains it, once nothing holds it open.
+            self._tail.wait_for_end()
+        finally:
+            # Only this thread reads the protocol pipe, so closing it cannot wait on a reader,
+            # even when the hang guard interrupted the waits above.
+            if process.stdout is not None:
+                process.stdout.close()
 
     def __enter__(self) -> AlembicProcess:
         return self

@@ -18,6 +18,3 @@ htmlcov/
 
 # Local environment
 .env
-
-# Local run artifacts
-.claude/runs/

@@ -33,7 +33,7 @@ import pytest
 
 from suite_policy import database, hang
 from suite_policy.alembic_chain import Chain, ChainUnreadable
-from suite_policy.alembic_runner import AlembicProcess, RunnerGone
+from suite_policy.alembic_runner import AlembicProcess, Reply, RunnerGone
 from suite_policy.run import LIMIT, SETTINGS, settings_of, state_of
 from suite_policy.settings import Settings
 
@@ -42,6 +42,9 @@ ALEMBIC = "alembic"
 KIND = "migration"
 EXTRA = "pytest-suite-policy[alembic]"
 _DATABASE_SUFFIX = "mig2"
+# one_head's runner gets the database variables pointed at a database that is never created, so
+# product code that reads them at import can be imported, and any connection fails.
+_NO_DATABASE_SUFFIX = "mig0"
 
 
 class MigrationFailure(Exception):
@@ -118,30 +121,43 @@ class _CheckItem(pytest.Item):
         pytest.fail(f"step {failure.step}, {place}:\n{failure.detail}", pytrace=False)
 
     def setup(self) -> None:
+        try:
+            self._set_up()
+        except hang.TestHung:
+            # The hang guard fails the phase with its own message once it returns.
+            return
+
+    def _set_up(self) -> None:
         config = self.config
         settings = settings_of(config)
         state = state_of(config)
         worker = str(getattr(config, "workerinput", {}).get("workerid", "main"))
-        process = f"{worker}_{_DATABASE_SUFFIX}"
+        suffix = _DATABASE_SUFFIX if self.uses_database else _NO_DATABASE_SUFFIX
+        process = f"{worker}_{suffix}"
         base = state.base_url
-        check_url = None
-        if self.uses_database and base is not None:
-            check_url = base.with_name(database.own_database_name(base.name, state.run, process))
+        runner_url = None
+        if base is not None:
+            runner_url = base.with_name(database.own_database_name(base.name, state.run, process))
         self._runner = AlembicProcess(
-            self.path, config.rootpath, check_url, settings.database_env, settings.lock_timeout
+            self.path, config.rootpath, runner_url, settings.database_env, settings.lock_timeout
         )
+        failure: MigrationFailure | None = None
         try:
             self._chain = self._runner.chain()
         except (ChainUnreadable, RunnerGone) as error:
-            self.fail(MigrationFailure("setup", f"the chain cannot be read: {error}"))
+            failure = MigrationFailure("setup", f"the chain cannot be read: {error}")
+        if failure is not None:
+            self.fail(failure)
         if not self.uses_database:
             return
-        if base is None or check_url is None:
+        if base is None:
             pytest.skip(f"no test database: set {state.database_source or 'suite_database_env'}")
         try:
             self._database = database.create_own_database(base, state.run, process)
         except Exception as error:
-            self.fail(MigrationFailure("setup", f"cannot create the check's database: {error}"))
+            failure = MigrationFailure("setup", f"cannot create the check's database: {error}")
+        if failure is not None:
+            self.fail(failure)
         self._limit(settings, state.run, len(self._chain.revisions))
 
     def _limit(self, settings: Settings, run: str, revisions: int) -> None:
@@ -217,7 +233,7 @@ class ModelsMatch(_CheckItem):
         try:
             reply = self.runner.apply([revision.id for revision in revisions])
         except RunnerGone as error:
-            self.fail(MigrationFailure("upgrade", str(error)))
+            reply = Reply(ok=False, error=str(error))
         if not reply.ok:
             self.fail(
                 MigrationFailure("upgrade", reply.error, reply.revision, paths.get(reply.revision))
@@ -225,7 +241,7 @@ class ModelsMatch(_CheckItem):
         try:
             reply = self.runner.check()
         except RunnerGone as error:
-            self.fail(MigrationFailure("comparison", str(error)))
+            reply = Reply(ok=False, error=str(error))
         if not reply.ok:
             self.fail(MigrationFailure("comparison", reply.error))
 
@@ -263,9 +279,15 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def _add_to_a_run_without_arguments(config: pytest.Config, path: Path) -> None:
-    if config.args_source == pytest.Config.ArgsSource.ARGS:
-        return
     here = config.invocation_params.dir
+    source = config.args_source
+    if source == pytest.Config.ArgsSource.ARGS:
+        return
+    if source == pytest.Config.ArgsSource.INVOCATION_DIR and here.resolve() != (
+        config.rootpath.resolve()
+    ):
+        # A run from a subfolder of the rootdir runs that subfolder, as a run naming it would.
+        return
     target = path.resolve()
     for argument in config.args:
         named = (here / argument.split("::", 1)[0]).resolve()

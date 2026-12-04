@@ -173,7 +173,10 @@ class AlembicProcess:
     ) -> None:
         environment = runner_environment(os.environ, database, variables, lock_timeout)
         self._process = subprocess.Popen(
-            [sys.executable, "-m", "suite_policy.alembic_runner", str(config_path.resolve())],
+            # -P: the rootdir is not put first on sys.path, so a product's own package named
+            # like a library does not shadow it; Alembic's prepend_sys_path adds the product's
+            # paths, as on the command line.
+            [sys.executable, "-P", "-m", "suite_policy.alembic_runner", str(config_path.resolve())],
             cwd=root,
             env=environment,
             stdin=subprocess.PIPE,
@@ -273,8 +276,9 @@ class AlembicProcess:
                 process.kill()
                 process.wait()
         self._tail.wait_for_end()
-        if process.stdout is not None:
-            process.stdout.close()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
 
     def __enter__(self) -> AlembicProcess:
         return self

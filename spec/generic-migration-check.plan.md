@@ -500,7 +500,7 @@ Several processes, released history
 | Any exception from a downgrade is a refusal if nothing changed and it passes once the rows are gone | Alembic has no refusal type | A refusal is told from a broken downgrade by behaviour, not wording |
 | After a refusal: first only the rows of the last fill, then the revision's tables and those pointing at them | nothing runs between the fill and the downgrade but a downgrade proven to have changed nothing, so the rows' `ctid` still holds | The first stage keeps rows earlier revisions seeded. The second loses them: the walk refills empty tables (Approach step 5), so later revisions run with rows, but not with the earlier revisions' data, and a later failure names what was emptied (31) |
 | Each downgrade attempt is judged against reads taken immediately before it | Read order (Contract) | A cleanup does not make the next attempt look destructive |
-| The deliberate marker is a module-level string constant read by `ast` | the brief offered a constant or a docstring line, readable without importing | The reason reaches the report; a docstring line could match by accident |
+| The deliberate marker is a module-level string constant read by `ast` | a constant or a docstring line were the two candidates, readable without importing | The reason reaches the report; a docstring line could match by accident |
 | A downgrade that copies data back before dropping is declared with the marker; its reason says so | the check sees what is dropped, not where the data went | Telling copied data from lost data would need the product's meaning |
 | Comparison through `alembic check` and `suite_migration_compare`, not a metadata import path | `env.py` already names the target metadata and the comparison options | Same differences as the product's own autogenerate |
 | An empty chain fails `one_head` | a check over a set states that the set is not empty | Turned on and checking nothing is not green |
@@ -561,7 +561,11 @@ Rejected options:
 | D5 | A hang in `models_match` | `runtest` lets the hang guard's interruption end the call quietly, so the report shows the guard's message naming the test and the limit, not a traceback through the runner | the hang message is the one that says what to do | the default traceback through `alembic_runner` | remove the `except hang.TestHung` in `ModelsMatch.runtest` | technical | |
 | D6 | The text for two heads and for an empty chain | names the heads and the configuration file and says to join them with a merge revision (`alembic merge heads`); an empty chain says there is nothing to check | the fix is the command a developer runs next | the bare count | change `OneHead.runtest` | technical | |
 | D7 | What the newest-Alembic CI job runs | the tests of the migration check only, on Python 3.13, after `uv pip install --upgrade alembic` past the lock | only these tests reach Alembic; the rest of the suite does not change with its version | the whole suite once more | widen the job's `pytest` line | technical | |
-| D8 | What the README says about an async `env.py` | "has not been tried" under "What it does not do yet"; no async variant in the tests | the products the check is built for write `env.py` synchronous; a claim of support would be untested | claim support | add a test with an async `env.py` and drop the line | technical | |
+| D8 | What the README says about an async `env.py` | "has not been tried" under "What it does not do yet"; no async variant in the tests | an async `env.py` is not among the variants the tests build; a claim of support would be untested | claim support | add a test with an async `env.py` and drop the line | technical | |
+| D9 | `one_head`'s runner environment in a run with a test database | the database variables and `SUITE_POLICY_MIGRATION_URL` name `<base>_<run>_<process>_mig0`, a database never created; removed without a test database | revision modules may import product code that reads the URL at import; removing the variables made a readable chain unreadable, while pointing them at the process's database would let a stray connection reach it | remove them (the plan's first text) | pass `None` as the runner's database for `one_head` | technical | |
+| D10 | Alembic configuration kept in `pyproject.toml` (`[tool.alembic]`) | not read; listed under "What it does not do yet" | the check reads the file `suite_alembic_config` names, an ini file, as criterion 3 describes; reading `pyproject.toml` too is new behaviour with its own tests | build `Config` with `toml_file` as well | add `toml_file` in `alembic_chain.alembic_config` and its tests | technical | |
+| D11 | A run that starts in a subfolder of the rootdir | does not collect the check, like a run naming that subfolder | criterion 2 defines a run without arguments as one from `testpaths` or from the rootdir | collect it in every run that names no paths | drop the `INVOCATION_DIR` condition in `_add_to_a_run_without_arguments` | technical | |
+| D12 | Which Alembic versions CI runs | the locked one with the whole suite, 1.19 and the newest release with the check's tests | the README states 1.19 as the oldest supported version; only a version CI ran is supported | state "tried on 1.19" | drop the `1.19` leg and reword the README | technical | |
 
 ## Out of scope
 
@@ -570,8 +574,7 @@ Rejected options:
 - Wiring the check into any product.
 - Downgrades that delete or rewrite rows without dropping a table or column (requirement 13).
 - Multi-database Alembic setups.
-- Starting the walk from a baseline revision for speed (only if a real chain proves too slow, with the owner).
-- Updating the standards that list this check as still to build: a separate change there after the release.
+- Starting the walk from a baseline revision for speed (only if a real chain proves too slow).
 
 ## Size
 

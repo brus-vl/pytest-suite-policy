@@ -273,8 +273,8 @@ The Alembic configuration file is then collected as a test file holding two test
   the report prints that as a deviation.
 
 A run without arguments (from `testpaths`, or from the rootdir when there are none) collects the file next to the
-suite's own tests, under xdist too; `pytest alembic.ini` runs the check alone, and a run that names other paths does
-not collect it. A failure names its step — `setup`, `upgrade` or `comparison` — with the error Alembic or the
+suite's own tests, under xdist too; `pytest alembic.ini` runs the check alone, and a run that names other paths, or
+starts in a subfolder of the rootdir, does not collect it. A failure names its step — `setup`, `upgrade` or `comparison` — with the error Alembic or the
 database gave; a failed upgrade names the revision and its file. The package's own code is left out of it.
 
 How it runs:
@@ -283,7 +283,11 @@ How it runs:
   that reads a database URL at import. So Alembic runs only in a runner process started for the test, with the
   working directory at the rootdir. Its environment is the test process's, except that every set variable of
   `suite_database_env` and `SUITE_POLICY_MIGRATION_URL` name the check's database, `sqlalchemy.url` is set to the
-  same URL, and `PGOPTIONS` gets `-c lock_timeout=<suite_lock_timeout>`.
+  same URL, and `PGOPTIONS` gets `-c lock_timeout=<suite_lock_timeout>`. `one_head` needs no database: its runner
+  gets a URL of a database that is never created, so product code that reads the variables at import can be
+  imported and nothing can connect. Without a test database the variables are removed. The runner does not put the
+  rootdir first on `sys.path`, so a product's own package named `alembic` does not shadow the library; the
+  product's paths come from Alembic's `prepend_sys_path`, as on the command line.
 - **In a database of its own.** `models_match` creates a database next to the source database, named like the
   process's own with `_mig2` at the end, and drops it in teardown, whatever the outcome. The stale cleanup
   recognises it by the same age rule.
@@ -429,8 +433,10 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   again, the schema compared after each step.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
-  migrations on an async engine has not been tried. Alembic 1.19 is the oldest version it supports; a version
-  without the step API it uses fails the check's setup with the installed version.
+  migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in
+  `pyproject.toml` (`[tool.alembic]`) is not read. Alembic 1.19 is the oldest version it supports, and CI runs the
+  check on 1.19, the locked version and the newest release; a version without the step API it uses fails the
+  check's setup with the installed version.
 - What a product's `env.py` does before Alembic hands it the migration connection — Alembic creates its version
   table there — is outside the check's guard.
 - A product's settings that read `.env` themselves while the tests run: the variables are removed, the file is

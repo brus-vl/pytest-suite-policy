@@ -418,7 +418,8 @@ class _Walk:
         from suite_policy.schema_snapshot import lost_data, schema_differences
 
         tried = ["as it was"]
-        for attempt in (1, 2, 3):
+        stage = 0
+        while True:
             before = self._read_everything()
             try:
                 reply = self.runner.undo(revision.id)
@@ -441,17 +442,28 @@ class _Walk:
                         revision,
                     )
                 self.refusals += 1
-                if attempt == 1:
-                    tried.append(self._remove(revision, inserted))
-                elif attempt == 2:
-                    tried.append(self._empty(revision, previous, _renewed(existed, seeded)))
-                else:
+                if stage == 2:
+                    again = [f"again {how}" for how in tried[1:]]
+                    again[-1] = f"and {again[-1]}"
                     self._stop(
                         "downgrade",
-                        f"the downgrade raised {tried[0]}, again {tried[1]}, "
-                        f"and again {tried[2]}:\n" + reply.error,
+                        f"the downgrade raised {', '.join([tried[0], *again])}:\n" + reply.error,
                         revision,
                     )
+                removed = self._remove(revision, inserted) if stage == 0 else None
+                if removed is not None:
+                    tried.append(removed)
+                    stage = 1
+                    continue
+                emptied = self._empty(revision, previous, _renewed(existed, seeded))
+                if stage == 0:
+                    emptied = (
+                        "with the rows of the check's last fill left in place, since a row it "
+                        "did not put in points at them and they can only go with their tables, "
+                        f"and so {emptied}"
+                    )
+                tried.append(emptied)
+                stage = 2
                 continue
             after, remaining = self._read_schema_and_holdings()
             problems: list[str] = []
@@ -484,8 +496,10 @@ class _Walk:
                 )
             return
 
-    def _remove(self, revision: Revision, inserted: list[Inserted]) -> str:
-        """Remove the rows of the check's last fill; say what the next attempt runs with."""
+    def _remove(self, revision: Revision, inserted: list[Inserted]) -> str | None:
+        """Remove the rows of the check's last fill; say what the next attempt runs with, or
+        return ``None`` when a row the fill did not put in points at one of them, so the rows can
+        only go with the tables (the second stage)."""
         import psycopg
 
         from suite_policy.row_generator import RowsKept, RowsMoved, delete_inserted
@@ -500,6 +514,8 @@ class _Walk:
             problem = f"{error}; the next attempt would be judged on rows that are not there"
         except RowsKept as error:
             problem = f"{error}; the next attempt would be judged on rows the check put in"
+        except psycopg.errors.ForeignKeyViolation:
+            return None
         except psycopg.Error as error:
             problem = f"{error}".strip()
         if problem:

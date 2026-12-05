@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.1 — unreleased
+
+- The stairway no longer fails a correct chain on a table that already holds rows — a singleton a revision seeds,
+  say — when the database refuses the check's generated row on the table's own unique, primary-key, check or
+  exclusion constraint or unique index. Such a table is left as it was, and so is a table whose keys that may not
+  be null need a new row in it; the report names each one as a deviation, with the constraint. A table the
+  check's own cleanup emptied counts as holding rows. Each table is filled inside a savepoint of its own, with its
+  deferrable keys checked before the savepoint is released.
+- An empty list from the hook `pytest_suite_migration_rows` is no longer an error: it leaves the table as it is,
+  and the report names it.
+
 ## 0.8.0 — unreleased
 
 - The generic migration check, second part: the `stairway` test. From an empty database, every revision is

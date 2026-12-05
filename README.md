@@ -299,9 +299,13 @@ For each revision, with `P` the schema before it:
    its parent; Alembic's version table, wherever `env.py` puts it, gets nothing. Values come from one counter, so
    they do not repeat in one walk while their type has room: booleans and enum values take the first value of
    their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
-   so a unique column of such a type gets its values from the hook. A
-   table that cannot be filled fails here, naming it with the database's error; a cycle of keys that may not be
-   null names the tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
+   so a unique column of such a type gets its values from the hook. Each table is filled inside a savepoint of its
+   own. A table that already holds rows — a singleton a revision seeds, say — or that the check's own cleanup
+   emptied, whose generated row the database refuses on the table's own unique, primary-key, check or exclusion
+   constraint or unique index, is left as it was; so is such a table whose keys that may not be null need a new row
+   in a table that takes none. The report names each table left, with the constraint, as a deviation. Any other
+   refusal fails here, naming the table and the database's error; a cycle of keys that may not be null names the
+   tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
    elsewhere — fails here too, since the check could not find the row again.
 3. **`downgrade`** — the revision alone is undone (a merge un-merges into its parents; what it names in
    `depends_on` stays applied). The schema after it must be `P` — schemas, extensions and their versions, tables
@@ -472,9 +476,9 @@ start when one is not local; the report lists them, or says none were declared.
 (`schema.table`) after `revision`. Asked once per table per fill, before the generator; the first answer wins.
 `None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
 the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
-never gives twice, to build unique values from. An empty list, rows that are not mappings, a column the table does
-not have, an answer that is not a list of rows, an exception the hook raises, or rows the database refuses fail
-step `rows`, naming the table.
+never gives twice, to build unique values from. An empty list leaves the table as it is, unfilled, and the report
+names it. Rows that are not mappings, a column the table does not have, an answer that is not a list of rows, an
+exception the hook raises, or rows the database refuses fail step `rows`, naming the table.
 
 `pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
 singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.
@@ -522,6 +526,9 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
   the rights of the table's owner, which the check does not take.
 - A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
+- A table a revision creates empty and only a later revision seeds (a singleton, say) refuses the check's row while
+  it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
+  `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in

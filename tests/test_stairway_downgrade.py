@@ -1308,6 +1308,118 @@ def test_the_failure_after_the_third_attempt_says_how_many_rows_were_already_gon
     assert _says_gone(text, 1), text
 
 
+def _counting_kids(events: str) -> Rev:
+    """A child whose trigger (on ``events``) keeps a counter in its parent's row; the downgrade
+    refuses while either holds a row."""
+    return Rev(
+        "0001",
+        upgrade="\n".join(
+            [
+                sql("create table parents (id integer primary key, kids integer)"),
+                sql(
+                    "create table kids (id integer primary key,"
+                    " parent_id integer not null references parents (id))"
+                ),
+                sql(
+                    "create function count_kids() returns trigger language plpgsql as $$ begin"
+                    " if tg_op = 'INSERT' then update parents set kids = coalesce(kids, 0) + 1"
+                    " where id = new.parent_id; return new;"
+                    " else update parents set kids = coalesce(kids, 0) - 1"
+                    " where id = old.parent_id; return old; end if; end $$"
+                ),
+                sql(
+                    f"create trigger count_kids after {events} on kids"
+                    " for each row execute function count_kids()"
+                ),
+            ]
+        ),
+        downgrade=_guarded("kids", "parents")
+        + "\n".join(
+            [
+                sql("drop trigger count_kids on kids"),
+                sql("drop function count_kids()"),
+                sql("drop table kids"),
+                sql("drop table parents"),
+            ]
+        ),
+        file="0001_counting_kids.py",
+    )
+
+
+@pytest.mark.parametrize("events", ["insert or delete", "delete"])
+def test_a_child_whose_deleting_rewrites_its_parent_does_not_fail_the_cleanup(
+    with_urls: pytest.Pytester, events: str
+) -> None:
+    project = stairway_suite(with_urls, (_counting_kids(events),))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("0001")) == 2, "refused once, passed once"
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+KEYLESS_FAMILY = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table people (name text)"),
+            sql("create table staff (badge text) inherits (people)"),
+        ]
+    ),
+    downgrade=_guarded("people") + sql("drop table staff") + "\n" + sql("drop table people"),
+    file="0001_keyless_family.py",
+)
+
+
+def test_a_keyless_parent_and_child_filled_together_are_both_cleaned_after_a_refusal(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Both tables get a row at the same address in their own files. Nothing moved either, so the
+    delete of the parent's row must leave the child's row to its own delete."""
+    project = stairway_suite(with_urls, (KEYLESS_FAMILY,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("0001")) == 2
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+DIVERTED = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table accounts (id integer primary key)"),
+            sql("create table shadow (id integer primary key)"),
+            sql(
+                "create rule divert as on delete to accounts"
+                " do instead delete from shadow where id = old.id"
+            ),
+        ]
+    ),
+    downgrade=_guarded("accounts") + sql("drop table accounts") + "\n" + sql("drop table shadow"),
+    file="0001_diverted.py",
+)
+
+
+def test_a_rule_that_deletes_from_another_table_instead_fails_the_cleanup_naming_the_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The check's keyed row is still in ``accounts`` after its delete, so the next attempt cannot
+    be judged on the rows it assumes gone."""
+    stairway_suite(with_urls, (DIVERTED,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "0001", "0001_diverted.py")
+    assert re.search(r"\bpublic\.accounts\b", text), text
+
+
 # --- 22: a downgrade that changes something and then raises ---------------------------------------
 
 LEAKS = (

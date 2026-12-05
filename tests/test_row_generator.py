@@ -781,6 +781,61 @@ def test_delete_inserted_counts_a_row_a_deferred_trigger_deleted_at_the_commit_a
     assert gone == 1
 
 
+COUNTING_KIDS = [
+    "create table parents (id integer primary key, kids integer)",
+    "create table kids (id integer primary key,"
+    " parent_id integer not null references parents (id))",
+    "create function count_kids() returns trigger language plpgsql as $$ begin"
+    " if tg_op = 'INSERT' then"
+    " update parents set kids = coalesce(kids, 0) + 1 where id = new.parent_id; return new;"
+    " else update parents set kids = coalesce(kids, 0) - 1 where id = old.parent_id; return old;"
+    " end if; end $$",
+]
+
+
+@pytest.mark.parametrize("events", ["insert or delete", "delete"])
+def test_delete_inserted_finds_a_parent_the_deleting_of_its_child_rewrote(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]], events: str
+) -> None:
+    """Deleting the child updates the parent's counter, so the parent's row is another version of
+    itself by the time the check deletes it: only its key still finds it. With the trigger on
+    deletes alone the row has not moved before the cleanup starts."""
+    _run(
+        connection,
+        *COUNTING_KIDS,
+        f"create trigger count_kids after {events} on kids"
+        " for each row execute function count_kids()",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.parents", "public.kids"])
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 0
+    assert _count(scratch, "parents") == 0
+    assert _count(scratch, "kids") == 0
+
+
+def test_delete_inserted_deletes_a_keyless_parent_row_only_from_the_parent_itself(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    """A keyless parent's row is found at its address, but another table inheriting from it may
+    hold a row at the very same address, which the delete must not reach."""
+    _run(
+        connection,
+        "create table people (name text)",
+        "create table staff (badge text) inherits (people)",
+        "insert into staff (name, badge) values ('seed', 'b0')",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.people"])
+    _run(connection, "update only people set name = name || '!'")
+
+    with pytest.raises(RowsMoved):
+        delete_inserted(connection, inserted)
+
+    assert _rows(scratch, "select name, badge from staff") == [("seed", "b0")]
+    assert _rows(scratch, "select count(*) from only people") == [(1,)]
+
+
 def test_delete_inserted_raises_rows_moved_for_a_keyless_row_that_was_rewritten(
     scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
 ) -> None:

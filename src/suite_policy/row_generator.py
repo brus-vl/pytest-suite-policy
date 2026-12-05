@@ -61,6 +61,15 @@ class RowsMoved(RuntimeError):
     """A row one fill put into a table without a key was no longer where the fill left it."""
 
 
+@dataclass(frozen=True)
+class Left:
+    """A table one fill left as the upgrade left it, and why."""
+
+    revision: str
+    table: str
+    reason: str
+
+
 class RowsKept(RuntimeError):
     """A delete of a row one fill put in removed nothing, yet the row is still there."""
 
@@ -137,6 +146,8 @@ class RowGenerator:
 
     def __init__(self, rows_for: RowsFor, version_table: str) -> None:
         self._rows_for = rows_for
+        self.left: list[Left] = []
+        """Every table a fill left as the upgrade left it, in the order the tables were met."""
         self._version_table = version_table
         self._counter = itertools.count(1)
 
@@ -578,6 +589,12 @@ def _referenced_row(
         )
         query += f" where not exists (select 1 from {_quoted(table)} as t where {matched})"
     return connection.execute(query + " limit 1").fetchone()
+
+
+def _own_deferrable_keys(connection: Connection, table: str) -> list[str]:
+    """The schema-qualified names of the deferrable unique, primary-key and exclusion constraints
+    of ``table`` and of its partitions."""
+    raise NotImplementedError
 
 
 def _relation_names(connection: Connection, oids: set[int]) -> dict[int, str]:

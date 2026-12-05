@@ -200,6 +200,8 @@ class RowGenerator:
         a refused row there leaves the table as it is."""
         self._version_table = version_table
         self._counter = itertools.count(1)
+        self._answers: dict[str, tuple[list[Mapping[str, object]], bool]] = {}
+        """The hook's first answer for each table in the current fill."""
 
     def tables_to_fill(
         self,
@@ -237,6 +239,7 @@ class RowGenerator:
         inserted: list[Inserted] = []
         left: list[Left] = []
         writing = [tables[0] if tables else ""]
+        self._answers = {}
         try:
             with connection.transaction():
                 connection.execute("set constraints all deferred")
@@ -280,7 +283,14 @@ class RowGenerator:
 
     def _ask(self, revision: str, table: str) -> tuple[list[Mapping[str, object]], bool]:
         """The hook's rows for ``table`` and whether they are generated (the hook answered
-        ``None``); an empty list means "leave the table"."""
+        ``None``); an empty list means "leave the table". The hook is asked once per table per
+        fill: a table needed again for another table's key gets the first answer."""
+        if table not in self._answers:
+            self._answers[table] = self._ask_hook(revision, table)
+        rows, generated = self._answers[table]
+        return list(rows), generated
+
+    def _ask_hook(self, revision: str, table: str) -> tuple[list[Mapping[str, object]], bool]:
         serial = next(self._counter)
         try:
             answer = self._rows_for(revision, table, serial)

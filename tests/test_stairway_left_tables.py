@@ -903,6 +903,151 @@ def test_the_lines_of_the_fills_before_a_failure_are_printed_and_a_failed_fill_a
     assert stairway_lines(result) == left_lines(result)
 
 
+# --- Decided 2: a table the walk emptied stops counting once a fill puts a row into it ---------
+
+
+CODES = Rev(
+    "0001",
+    upgrade=sql("create table codes (id integer primary key, code text not null)"),
+    downgrade=refusing_rows("codes") + "\n" + sql("drop table codes"),
+    file="0001_codes.py",
+)
+CODES_COLUMN = Rev(
+    "0002",
+    ("0001",),
+    upgrade=sql("alter table codes add column note text"),
+    downgrade=refusing_rows("codes") + "\n" + sql("alter table codes drop column note"),
+    file="0002_note.py",
+)
+
+
+def _code_format(down: str) -> Rev:
+    return Rev(
+        "0003",
+        (down,),
+        upgrade=sql("delete from codes where code !~ '^[A-Z]{3}$'")
+        + "\n"
+        + sql("alter table codes add constraint code_format check (code ~ '^[A-Z]{3}$')"),
+        downgrade=sql("alter table codes drop constraint code_format"),
+        file="0003_code_format.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [(CODES, _code_format("0001")), (CODES, CODES_COLUMN, _code_format("0002"))],
+    ids=["on top of the creating revision alone", "after a revision the walk emptied the table at"],
+)
+def test_a_table_the_walk_emptied_earlier_and_a_fill_refilled_is_judged_by_its_rows_afresh(
+    with_urls: pytest.Pytester, chain: tuple[Rev, ...]
+) -> None:
+    """0003 deletes the rows that do not meet its new format and adds the check, so the table is
+    empty and refuses the check's row. The walk emptied it at 0002 and the refill after that put a
+    row back, so it no longer counts as emptied: an empty table that refuses fails ``rows``, with or
+    without 0002 in between."""
+    stairway_suite(with_urls, chain)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0003", "0003_code_format.py")
+    assert "public.codes" in text
+    assert "code_format" in text
+
+
+# --- S9, Decided 3: a table made after the walk emptied the singleton its key points at ---------
+
+CHILD_OF_STATE = Rev(
+    "0003",
+    ("0002",),
+    upgrade=sql(
+        "create table child (id integer primary key,"
+        " state_id integer not null references app_state (id))"
+    ),
+    downgrade=sql("drop table child"),
+    file="0003_child.py",
+)
+
+
+def test_a_table_created_after_the_walk_emptied_the_singleton_its_key_needs_is_left(
+    with_urls: pytest.Pytester,
+) -> None:
+    """At 0002 the cleanup empties ``app_state`` and its refill is refused on the check, so at
+    0003 the new ``child`` has no row to point at and ``app_state`` takes none. In the product the
+    seed is there, so ``child`` is left, and its line says the walk emptied the singleton."""
+    chain = (
+        singleton_rev("0001", (), CHECK),
+        widening_rev("0002", ("0001",), refusing=True),
+        CHILD_OF_STATE,
+    )
+
+    _, result = _passes(with_urls, chain)
+
+    assert left_lines(result) == [
+        refused_line(STATE, ["0001", "0002"], "only_one"),
+        refused_line(STATE, ["0002", "0003"], "only_one", state=emptied_state("0002")),
+        key_line("public.child", ["0003"], STATE, target_emptied_at="0002"),
+    ]
+    again = run_stairway(with_urls)
+    again.assert_outcomes(passed=1)
+    assert left_lines(again) == left_lines(result), "the same lines on every run"
+
+
+def test_the_same_chain_fails_when_the_singleton_is_empty_for_a_reason_of_the_chain_itself(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Nothing seeds ``app_state`` and the hook gives no rows for it at any revision, so it is
+    empty because of the chain, not the walk: the new ``child`` fails ``rows`` naming it."""
+    unseeded = Rev(
+        "0001",
+        upgrade=sql(CHECK.create[0]),
+        downgrade=sql("drop table app_state"),
+        file="0001_app_state.py",
+    )
+    chain = (unseeded, widening_rev("0002", ("0001",)), CHILD_OF_STATE)
+    stairway_suite(
+        with_urls,
+        chain,
+        conftest=hook_conftest('return [] if table == "public.app_state" else None'),
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0003", "0003_child.py")
+    assert "public.child" in text
+    assert "no new row" in text
+    assert STATE in text
+
+
+def test_a_hook_that_gives_no_rows_for_the_singleton_never_leaves_an_empty_child(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The same chain as the one that passes, but the hook answers an empty list for ``app_state``:
+    the walk still empties it at 0002, yet it is the hook that declines its row, so the new
+    ``child`` fails ``rows`` instead of being left."""
+    chain = (
+        singleton_rev("0001", (), CHECK),
+        widening_rev("0002", ("0001",), refusing=True),
+        CHILD_OF_STATE,
+    )
+    stairway_suite(
+        with_urls,
+        chain,
+        conftest=hook_conftest('return [] if table == "public.app_state" else None'),
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0003", "0003_child.py")
+    assert "public.child" in text
+    assert "no new row" in text
+
+
 # --- S2, S8: tables that inherit or are partitioned ---------------------------------------------
 
 
@@ -977,3 +1122,47 @@ def test_a_partition_the_second_stage_emptied_leaves_the_root_with_the_partition
         refused_line("public.ledger", ["0002", "0003"], "only_one", state=emptied_state("0002")),
     ]
     assert project.rows("ledger", "0003") == [[], []]
+
+
+# --- S2, S8: a table emptied through an inheriting child and a foreign key ----------------------
+
+INHERITED_KEY = Rev(
+    "0001",
+    upgrade=_created(
+        "create table base (id integer primary key)",
+        "create table kid (id integer primary key) inherits (base)",
+        "create table app_state (id integer primary key,"
+        " constraint only_one check (id = 1),"
+        " kid_id integer not null references kid (id))",
+        "insert into kid values (1)",
+        "insert into app_state values (1, 1)",
+    ),
+    downgrade=(
+        refusing_rows("base")
+        + "\n"
+        + refusing_rows("app_state")
+        + "\n"
+        + _created("drop table app_state", "drop table kid", "drop table base")
+    ),
+    file="0001_inherited_key.py",
+)
+BASE_RULE = Rev(
+    "0002",
+    ("0001",),
+    upgrade=sql("alter table base add constraint base_positive check (id > 0) no inherit"),
+    downgrade=refusing_rows("base") + "\n" + sql("alter table base drop constraint base_positive"),
+    file="0002_base_rule.py",
+)
+
+
+def test_a_singleton_the_second_stage_emptied_through_an_inheriting_child_is_left_empty(
+    with_urls: pytest.Pytester,
+) -> None:
+    """``base`` changes at 0002, and truncating it takes ``kid`` with it, and ``app_state`` through
+    its key to ``kid``. The refill finds ``app_state`` empty and refused on its check: it counts as
+    emptied by the walk."""
+    _, result = _passes(with_urls, (INHERITED_KEY, BASE_RULE))
+
+    assert refused_line(STATE, ["0002"], "only_one", state=emptied_state("0002")) in left_lines(
+        result
+    )

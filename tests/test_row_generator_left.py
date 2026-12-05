@@ -9,6 +9,7 @@ case is one table or three, so a failure names the rule that broke.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Mapping, Sequence
 
 import psycopg
@@ -348,6 +349,18 @@ REFUSALS = {
         "public.contacts",
         "public.contacts",
         "mail",
+    ),
+    "a domain's check named like a check of the table itself": (
+        (
+            "create domain orders_status as text constraint orders_status_check"
+            " check (value = 'open')",
+            "create table orders (id integer primary key, status orders_status not null,"
+            " constraint orders_status_check check (id > 0))",
+            "insert into orders values (1, 'open')",
+        ),
+        "public.orders",
+        "public.orders",
+        "orders_status_check",
     ),
     "a constraint of another table, reached by a trigger": (
         (
@@ -733,6 +746,91 @@ def test_a_hook_that_answers_none_for_the_same_table_next_time_gets_a_row(
     assert _count(connection, "roots") == 1
 
 
+def test_a_table_needed_again_in_one_fill_for_another_tables_key_is_asked_again_with_a_new_serial(
+    connection: Connection,
+) -> None:
+    """``u`` takes two rows, each with its own ``t`` through a one-to-one key; the hook builds the
+    rows of ``t`` from ``serial``, so a replayed answer would collide on its own key."""
+    _run(
+        connection,
+        "create table t (id integer primary key, code text not null unique)",
+        "create table u (id integer primary key, t_id integer not null unique references t (id))",
+    )
+    asked: list[tuple[str, int]] = []
+
+    def hook(revision: str, table: str, serial: int) -> Rows:
+        asked.append((table, serial))
+        if table == "public.t":
+            return [{"id": 100 + serial, "code": f"code-{serial}"}]
+        if table == "public.u":
+            return [{"id": 200 + serial}, {"id": 300 + serial}]
+        return None
+
+    generator = _generator(hook)
+
+    generator.fill(connection, "0001", ["public.u"])
+
+    assert generator.left == []
+    assert (_count(connection, "t"), _count(connection, "u")) == (2, 2)
+    serials = [serial for table, serial in asked if table == "public.t"]
+    assert len(serials) == 2
+    assert len(set(serials)) == 2, "each time t is needed again the hook gets a new serial"
+
+
+def test_an_empty_list_for_a_table_holds_for_the_rest_of_the_fill_though_the_hook_would_now_answer(
+    connection: Connection,
+) -> None:
+    """The hook gives no rows for ``z_parent`` the first time it is asked and ``None`` after: the
+    first answer decides, so ``z_parent`` is left and its child names it."""
+    _run(
+        connection,
+        "create table z_parent (id integer primary key)",
+        "create table a_child (id integer primary key,"
+        " parent_id integer not null unique references z_parent (id))",
+        "insert into z_parent values (1)",
+        "insert into a_child values (1, 1)",
+    )
+    asked: list[str] = []
+
+    def hook(revision: str, table: str, serial: int) -> Rows:
+        asked.append(table)
+        return [] if table == "public.z_parent" and asked.count(table) == 1 else None
+
+    generator = _generator(hook)
+
+    inserted = generator.fill(connection, "0001", ["public.z_parent", "public.a_child"])
+
+    assert inserted == []
+    assert generator.left == [
+        Left("0001", "public.z_parent", "hook", "", None),
+        Left("0001", "public.a_child", "key", "public.z_parent", None),
+    ]
+    assert asked.count("public.z_parent") == 1, "it is not asked again in the same fill"
+    assert (_count(connection, "z_parent"), _count(connection, "a_child")) == (1, 1)
+
+
+def test_the_empty_list_of_one_fill_does_not_decide_the_next_fill_of_the_same_generator(
+    connection: Connection,
+) -> None:
+    _run(
+        connection,
+        "create table z_parent (id integer primary key)",
+        "create table a_child (id integer primary key,"
+        " parent_id integer not null unique references z_parent (id))",
+        "insert into z_parent values (1)",
+        "insert into a_child values (1, 1)",
+    )
+    answers: dict[str, Rows] = {"public.z_parent": []}
+    generator = _generator(_answering(answers))
+    generator.fill(connection, "0001", ["public.z_parent", "public.a_child"])
+
+    answers.clear()
+    inserted = generator.fill(connection, "0002", ["public.a_child"])
+
+    assert [entry.table for entry in inserted] == ["public.z_parent", "public.a_child"]
+    assert len(generator.left) == 2, "only the first fill left anything"
+
+
 # --- S9: a table whose keys need a new row in a table that takes none ---------------------------
 
 PROFILES = (
@@ -777,11 +875,9 @@ def test_the_parent_that_takes_no_row_gets_no_record_when_it_is_not_among_the_ta
     assert _count(connection, "app_state") == 1
 
 
-def test_a_child_that_holds_no_rows_and_needs_a_row_in_a_table_that_takes_none_fails_naming_both(
-    connection: Connection,
-) -> None:
-    """The parent is empty, was emptied by the walk, and refuses the check's row, so it takes
-    none; the child holds no rows and was never emptied."""
+def _emptied_parent_and_new_child(connection: Connection) -> None:
+    """``app_state`` holds no rows, as the walk's second cleanup stage left it; its profile is new
+    and holds none either."""
     _run(
         connection,
         *CHECK_SINGLETON,
@@ -789,7 +885,59 @@ def test_a_child_that_holds_no_rows_and_needs_a_row_in_a_table_that_takes_none_f
         "create table app_state_profile (id integer primary key,"
         " state_id integer not null unique references app_state (id))",
     )
+
+
+def test_a_child_that_holds_no_rows_is_left_when_the_walk_emptied_the_table_its_key_needs(
+    connection: Connection,
+) -> None:
+    """The parent holds no rows only because the walk emptied it, and refuses the check's row, so
+    it takes none; the child holds no rows, but the cause is the walk's own cleanup."""
+    _emptied_parent_and_new_child(connection)
     generator = _generator()
+    generator.emptied[_oid(connection, "public.app_state")] = "0002"
+
+    inserted = generator.fill(connection, "0003", [PROFILE])
+
+    assert inserted == []
+    assert generator.left == [Left("0003", PROFILE, "key", "public.app_state", None, "0002")]
+    assert (_count(connection, "app_state"), _count(connection, "app_state_profile")) == (0, 0)
+
+
+def test_the_same_child_is_left_with_both_emptyings_when_the_walk_emptied_it_too(
+    connection: Connection,
+) -> None:
+    _emptied_parent_and_new_child(connection)
+    generator = _generator()
+    generator.emptied[_oid(connection, "public.app_state")] = "0001"
+    generator.emptied[_oid(connection, "public.app_state_profile")] = "0002"
+
+    generator.fill(connection, "0003", [PROFILE])
+
+    assert generator.left == [Left("0003", PROFILE, "key", "public.app_state", "0002", "0001")]
+
+
+def test_a_child_that_holds_no_rows_fails_when_its_parent_is_empty_for_a_reason_of_the_chain(
+    connection: Connection,
+) -> None:
+    """The parent is empty, no cleanup of the walk emptied it, and it refuses the check's row: that
+    refusal is on a table that holds no rows, which fails naming the parent (S3)."""
+    _emptied_parent_and_new_child(connection)
+    generator = _generator()
+
+    with pytest.raises(CannotFill) as caught:
+        generator.fill(connection, "0003", [PROFILE])
+
+    assert caught.value.table == "public.app_state"
+    assert generator.left == []
+
+
+def test_a_child_that_holds_no_rows_fails_when_the_hook_gave_no_rows_for_its_emptied_parent(
+    connection: Connection,
+) -> None:
+    """The walk emptied the parent, but the hook answered an empty list for it: the chain itself
+    declines the parent's row, so the child that holds no rows still fails naming the child."""
+    _emptied_parent_and_new_child(connection)
+    generator = _generator(_answering({"public.app_state": []}))
     generator.emptied[_oid(connection, "public.app_state")] = "0002"
 
     with pytest.raises(CannotFill) as caught:
@@ -799,7 +947,6 @@ def test_a_child_that_holds_no_rows_and_needs_a_row_in_a_table_that_takes_none_f
     assert "public.app_state" in caught.value.reason
     assert "no new row" in caught.value.reason
     assert generator.left == []
-    assert _count(connection, "app_state") == 0
 
 
 def test_rows_the_hook_gave_for_a_child_whose_key_still_needs_a_new_row_fail_the_fill(
@@ -816,6 +963,39 @@ def test_rows_the_hook_gave_for_a_child_whose_key_still_needs_a_new_row_fail_the
     assert "no new row" in caught.value.reason
     assert generator.left == []
     assert (_count(connection, "app_state"), _count(connection, "app_state_profile")) == (1, 1)
+
+
+def test_the_failure_for_a_child_names_the_refusal_at_the_parent_and_advises_rows_that_point_at_it(
+    connection: Connection,
+) -> None:
+    """The parent holds a row and refused the check's: the product can give the child rows that
+    point at what the parent holds, or answer an empty list for the child."""
+    _run(connection, *PROFILES)
+    generator = _generator(_answering({PROFILE: [{"bio": "from the hook"}]}))
+
+    with pytest.raises(CannotFill) as caught:
+        generator.fill(connection, "0001", ["public.app_state", PROFILE])
+
+    reason = caught.value.reason
+    assert "refused the check's row there on only_one" in reason
+    assert re.search(r"point at rows public\.app_state already holds", reason), reason
+    assert f"answer [] for {PROFILE}" in reason
+
+
+def test_the_failure_for_a_child_names_the_hooks_empty_list_and_advises_an_empty_list_for_the_child(
+    connection: Connection,
+) -> None:
+    """The parent holds no rows and the hook gave none for it: there is nothing to point at, so
+    the one advice is to answer an empty list for the child."""
+    generator = _emptied_child(connection, emptied=False)
+
+    with pytest.raises(CannotFill) as caught:
+        generator.fill(connection, "0003", ["public.entries"])
+
+    reason = caught.value.reason
+    assert "the hook pytest_suite_migration_rows gave no rows for it" in reason
+    assert "answer [] for public.entries" in reason
+    assert "already holds" not in reason, "the parent holds no rows to point at"
 
 
 def test_a_child_whose_key_can_use_an_existing_row_of_the_singleton_takes_it(

@@ -1,8 +1,8 @@
 """The report lines for the tables a fill left as they were (S7), built from ``Left`` records alone.
 
 ``left_deviations`` takes the records every completed fill appended and gives one line per
-``(cause, table, detail, emptied_at)``, naming the revisions in the order they came. The three
-sentences are those of the plan; ``left_report`` spells them out.
+``(cause, table, detail, emptied_at, target_emptied_at)``, naming the revisions in the order they
+came. The three sentences are those of the plan; ``left_report`` spells them out.
 """
 
 from __future__ import annotations
@@ -24,8 +24,14 @@ def _refused(
     return Left(revision, table, "refused", detail, emptied_at)
 
 
-def _key(revision: str, table: str = "public.app_state_profile", target: str = STATE) -> Left:
-    return Left(revision, table, "key", target, None)
+def _key(
+    revision: str,
+    table: str = "public.app_state_profile",
+    target: str = STATE,
+    emptied_at: str | None = None,
+    target_emptied_at: str | None = None,
+) -> Left:
+    return Left(revision, table, "key", target, emptied_at, target_emptied_at)
 
 
 def _hook(revision: str, table: str = "public.widgets") -> Left:
@@ -176,3 +182,60 @@ def test_the_same_records_give_the_same_lines_every_time_and_are_not_changed() -
     assert len(first) == 4
     assert records[0] == _refused("0001"), "the records are read, not rewritten"
     assert all(line.startswith("DEVIATION: stairway: ") for line in first)
+
+
+# --- the target's emptying: a fifth part of the line's identity ---------------------------------
+
+
+def test_a_key_line_names_the_revision_whose_cleanup_emptied_the_end_of_the_chain() -> None:
+    child = "public.child"
+
+    assert left_deviations([_key("0003", table=child, target_emptied_at="0002")]) == [
+        key_line(child, ["0003"], STATE, target_emptied_at="0002")
+    ]
+    assert left_deviations([_key("0003", table=child, target_emptied_at="0002")])[0].endswith(
+        ", as the check's own cleanup emptied it at revision 0002"
+    )
+
+
+def test_a_key_line_without_an_emptied_target_has_no_suffix() -> None:
+    (line,) = left_deviations([_key("0003")])
+
+    assert line.endswith("which public.app_state does not take")
+
+
+def test_the_tables_own_emptying_and_the_targets_are_told_apart_in_one_line() -> None:
+    child = "public.child"
+    records = [_key("0003", table=child, emptied_at="0002", target_emptied_at="0001")]
+
+    assert left_deviations(records) == [
+        key_line(
+            child,
+            ["0003"],
+            STATE,
+            state=emptied_state("0002"),
+            target_emptied_at="0001",
+        )
+    ]
+
+
+def test_key_records_that_differ_only_in_the_targets_emptying_are_separate_lines() -> None:
+    child = "public.child"
+    records = [
+        _key("0003", table=child),
+        _key("0004", table=child, target_emptied_at="0002"),
+        _key("0005", table=child),
+        _key("0006", table=child, target_emptied_at="0002"),
+        _key("0007", table=child, target_emptied_at="0004"),
+    ]
+
+    assert left_deviations(records) == [
+        key_line(child, ["0003", "0005"], STATE),
+        key_line(child, ["0004", "0006"], STATE, target_emptied_at="0002"),
+        key_line(child, ["0007"], STATE, target_emptied_at="0004"),
+    ]
+
+
+def test_a_left_record_carries_the_targets_emptying_and_it_defaults_to_none() -> None:
+    assert Left("0001", STATE, "refused", "only_one", None).target_emptied_at is None
+    assert Left("0003", "public.child", "key", STATE, None, "0002").target_emptied_at == "0002"

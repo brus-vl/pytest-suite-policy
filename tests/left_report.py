@@ -2,8 +2,8 @@
 
 A table the check leaves as it is (the database refused its row, its keys need a row in a table that
 takes none, or the product's hook gave no rows) is named in one deviation line per ``(cause, table,
-detail, state)``. These builders spell the three lines out in full, so a test compares a whole line
-and never a fragment of one.
+detail, state, target state)``. These builders spell the three lines out in full, so a test
+compares a whole line and never a fragment of one.
 """
 
 from __future__ import annotations
@@ -40,10 +40,23 @@ def refused_line(
     )
 
 
-def key_line(table: str, revisions: Sequence[str], target: str, state: str = AS_IT_WAS) -> str:
+def key_line(
+    table: str,
+    revisions: Sequence[str],
+    target: str,
+    state: str = AS_IT_WAS,
+    target_emptied_at: str | None = None,
+) -> str:
+    """The key sentence; ``target_emptied_at`` adds the suffix naming the revision whose cleanup
+    emptied the table at the end of the chain."""
+    suffix = (
+        ""
+        if target_emptied_at is None
+        else f", as the check's own cleanup emptied it at revision {target_emptied_at}"
+    )
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at(revisions)}, since its keys need "
-        f"a new row in {target}, which {target} does not take"
+        f"a new row in {target}, which {target} does not take{suffix}"
     )
 
 

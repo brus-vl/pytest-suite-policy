@@ -20,12 +20,14 @@ Stubs (bodies to come):
 
 - `src/suite_policy/row_generator.py`
   - `Left` — frozen dataclass `(revision: str, table: str, cause: str, detail: str)`: a table one fill left as it
-    was. `cause` is `"refused"` (S2; `detail` is the constraint name the database reported), `"key"` (S9; `detail`
-    is the referenced table, `schema.table`) or `"hook"` (S6; `detail` is empty). `table` is `schema.table`.
+    was. `cause` is `"refused"` (S2; `detail` is the constraint name the database reported), `"emptied"` (S2 on a
+    table the walk's own cleanup emptied; `detail` is the constraint name), `"key"` (S9; `detail` is the referenced
+    table, `schema.table`) or `"hook"` (S6; `detail` is empty). `table` is `schema.table`.
   - `RowGenerator.left` — `list[Left]`, appended by every fill that completes, at most one entry per table per
     fill, in the order the tables were chosen.
-  - `RowGenerator.emptied` — `set[str]`: the tables the walk's own cleanup emptied (second stage), which S2 treats
-    as holding rows. The walk adds to it; the generator only reads it.
+  - `RowGenerator.emptied` — `dict[str, str]`: each table the walk's own cleanup emptied (second stage), mapped to
+    the revision whose cleanup first emptied it; S2 treats these tables as holding rows. The walk adds to it; the
+    generator only reads it.
   - `_own_deferrable_keys(connection, table) -> list[str]` — the schema-qualified, quoted names of the deferrable
     unique, primary-key and exclusion constraints of `table` and of all its partitions, at every level.
 - `src/suite_policy/migration_check.py`
@@ -56,8 +58,8 @@ S2. A table chosen for the fill is left as it was when all of these hold:
       the table being filled or of one of its partitions (at any level) — not of a domain, not of another table;
     - the table, read through itself with its partitions and inheriting children, holds at least one row when its
       savepoint opens, or the walk's own cleanup emptied it earlier (`RowGenerator.emptied`).
-    Then its savepoint is rolled back, nothing of it is recorded for cleanup, one `Left(cause="refused")` is
-    appended, the fill goes on with the next table, and the walk goes on.
+    Then its savepoint is rolled back, nothing of it is recorded for cleanup, one `Left` is appended — cause
+    `"emptied"` when the table holds no rows and is in `RowGenerator.emptied`, `"refused"` otherwise — the fill goes on with the next table, and the walk goes on.
 S3. Any refusal that misses one of S2's conditions fails step `rows` naming the table and the database's error, as
     at 0.8.0: a refusal on a table that holds no rows; a refused row the hook gave; "no partition of relation …
     found for row" (23514 without a constraint); a domain's check; a constraint of another table (a trigger
@@ -76,6 +78,9 @@ S7. The report prints, after the stairway's other deviations, one line per table
     - refused: `DEVIATION: stairway: <table> was left as it was at revision <rev>[, <rev>…], since the database
       refused the check's row on <constraint>; if it can take no more rows, answer [] for it from the hook
       pytest_suite_migration_rows, otherwise give a row it accepts`;
+    - emptied: `DEVIATION: stairway: <table> was left empty at revision <rev>[, …], since the check's own cleanup
+      emptied it at revision <emptied-at> and the database refused the check's row on <constraint>`, where
+      `<emptied-at>` is the revision `RowGenerator.emptied` holds for the table;
     - key: `DEVIATION: stairway: <table> was left as it was at revision <rev>[, …], since its key to <target> needs
       a new row there, which <target> does not take`;
     - hook: `DEVIATION: stairway: the hook pytest_suite_migration_rows gave no rows for <table> at revision
@@ -95,7 +100,8 @@ S8. A table left as it was takes part in downgrade, re-upgrade and the model com
     - a later revision that adds a column to the singleton passes, leaving it as it was; a downgrade of that later
       revision that drops the table's data still fails as lost data;
     - when that later revision's downgrade refuses and the second stage empties the singleton, the refill after
-      the re-upgrade and every later fill leave it empty (S2, emptied by the walk) instead of failing.
+      the re-upgrade and every later fill leave it empty (S2, emptied by the walk) instead of failing, and the
+      report prints the emptied line of S7 for it.
 S9. A not-null foreign key whose referenced table takes no new row — the fill there was left by S2, or the hook
     answered `[]` for it — when the referencing table needs one (a one-to-one key with no free referenced row, or
     an empty referenced table): the referencing table is left as it was, with one `Left(cause="key")`, if it
@@ -176,7 +182,7 @@ The blind checklist (20 items) against the criteria:
 | "Holds rows" is read through the table as filled, with partitions and inheriting children, when its savepoint opens | `_empty` in `row_generator.py` reads the table without `ONLY`, as `tables_to_fill` does; a table filled earlier in the same fill counts its rows | One read per table, before its own insert |
 | The constraint must belong to the table or its partitions, by name and relation in `pg_constraint` | `_table_named` already reads the error's diagnostics; a domain check and "no partition found" carry no such constraint | Those still fail `rows` |
 | Check constraints are never deferrable in PostgreSQL, so only unique, primary-key and exclusion constraints are set `IMMEDIATE` | PostgreSQL documentation, `SET CONSTRAINTS` | Foreign keys stay deferred |
-| A table the walk's own second cleanup stage emptied counts as holding rows | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data | The table stays empty for the rest of the walk, reported |
+| A table the walk's own second cleanup stage emptied counts as holding rows | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data | The table stays empty for the rest of the walk; its line says the walk emptied it (S7) |
 | Report lines are deviations, aggregated per table and cause | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table and cause |
 | No new setting | minimalism; the hook gives per-table control | — |
 

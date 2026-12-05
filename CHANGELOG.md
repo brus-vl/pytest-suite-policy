@@ -12,6 +12,11 @@
   setting `suite_migration_forward_only` lists released revisions that are upgraded and never undone. The report
   prints one line per run with how far the walk got, its time, the refusals and the slowest revision.
 - The stairway works in a database of its own (`…_mig1`), which the stale cleanup recognises too.
+- After a refusal the check finds its rows by the table's primary key or replica identity index, so the
+  product's own triggers may rewrite or delete them in between; a table with neither is found by the rows'
+  physical address. When a foreign key keeps the rows from being removed one by one (an audit row a trigger
+  added, say), the check goes straight to emptying the revision's tables. Tables whose triggers forbid deleting
+  rows, and inserts a trigger or rule puts elsewhere, are stated limits.
 
 ## 0.7.0 — unreleased
 

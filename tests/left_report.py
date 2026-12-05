@@ -20,8 +20,10 @@ ADVICE = (
 )
 
 
-NOTHING_ASKED = (
-    "it holds no rows only because of the check's own cleanup, so nothing is asked of the product"
+EMPTIED_ASK = (
+    "it holds no rows only because of the check's own cleanup: a row it accepts next to the rows "
+    "it held, from the hook pytest_suite_migration_rows, keeps the tables keyed to it checked, "
+    "and a table that admits a single row has no such row"
 )
 
 
@@ -39,9 +41,9 @@ def at(revisions: Sequence[str]) -> str:
 def refused_line(
     table: str, revisions: Sequence[str], constraint: str, state: str = AS_IT_WAS
 ) -> str:
-    """The refused sentence; what it asks of the product depends on the state: the usual advice
-    when the table held rows, nothing when it holds none only because the walk emptied it."""
-    ask = ADVICE if state == AS_IT_WAS else NOTHING_ASKED
+    """The refused sentence; its ending depends on the state: the usual advice when the table held
+    rows, the note about the walk's cleanup when it holds none only because the walk emptied it."""
+    ask = ADVICE if state == AS_IT_WAS else EMPTIED_ASK
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at(revisions)}, since the database "
         f"refused the check's row on {constraint}; {ask}"
@@ -63,7 +65,7 @@ def key_line(
         if target_emptied_at is None
         else (
             f", as the check's own cleanup emptied it at revision {target_emptied_at},"
-            f" so {table} is not checked for lost data from here on"
+            f" so {table} is not checked for lost data at those revisions"
         )
     )
     return (

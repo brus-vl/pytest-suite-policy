@@ -195,7 +195,7 @@ def test_a_key_line_names_the_revision_whose_cleanup_emptied_the_end_of_the_chai
     ]
     assert left_deviations([_key("0003", table=child, target_emptied_at="0002")])[0].endswith(
         ", as the check's own cleanup emptied it at revision 0002,"
-        " so public.child is not checked for lost data from here on"
+        " so public.child is not checked for lost data at those revisions"
     )
 
 
@@ -247,7 +247,7 @@ def test_the_lost_data_clause_names_the_left_table_and_not_the_end_of_the_chain(
 
     assert line.endswith(
         "as the check's own cleanup emptied it at revision 0001,"
-        " so public.other_child is not checked for lost data from here on"
+        " so public.other_child is not checked for lost data at those revisions"
     )
     assert "so public.app_state is not checked" not in line
 
@@ -264,19 +264,21 @@ def test_a_refused_line_in_the_as_it_was_state_ends_with_the_usual_advice() -> N
     )
 
 
-def test_a_refused_line_in_the_emptied_state_asks_nothing_of_the_product() -> None:
+def test_a_refused_line_in_the_emptied_state_says_why_and_never_advises_an_empty_list() -> None:
     (line,) = left_deviations([_refused("0003", emptied_at="0002")])
 
     assert line.endswith(
-        "; it holds no rows only because of the check's own cleanup, so nothing is asked of "
-        "the product"
+        "; it holds no rows only because of the check's own cleanup: a row it accepts next to the "
+        "rows it held, from the hook pytest_suite_migration_rows, keeps the tables keyed to it "
+        "checked, and a table that admits a single row has no such row"
     )
     assert "answer []" not in line
-    assert "give a row" not in line
+    assert "otherwise give a row it accepts" not in line
 
 
 def test_the_two_states_of_one_table_end_differently_in_their_own_lines() -> None:
     first, second = left_deviations([_refused("0001"), _refused("0002", emptied_at="0002")])
 
     assert "answer [] for it" in first
-    assert "nothing is asked of the product" in second
+    assert "only because of the check's own cleanup" in second
+    assert "answer []" not in second

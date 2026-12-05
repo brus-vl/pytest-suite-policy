@@ -70,11 +70,12 @@ class Left:
     """``schema.table``."""
     cause: str
     """``"refused"``: the database refused the check's row; ``"emptied"``: the same, on a table
-    the walk's own cleanup emptied; ``"key"``: a not-null key needs a new row its referenced table
-    does not take; ``"hook"``: the hook answered an empty list."""
+    the walk's own cleanup emptied; ``"key"``: a not-null key, directly or along a chain of
+    such keys, needs a new row in a table that does not take one; ``"hook"``: the hook answered
+    an empty list."""
     detail: str
-    """The constraint the database reported (``refused``, ``emptied``), the referenced table
-    (``key``), or empty (``hook``)."""
+    """The constraint the database reported (``refused``, ``emptied``), the table at the end of the
+    key chain that takes no new row (``key``), or empty (``hook``)."""
 
 
 class RowsKept(RuntimeError):
@@ -155,9 +156,10 @@ class RowGenerator:
         self._rows_for = rows_for
         self.left: list[Left] = []
         """Every table a completed fill left as it was, at most once per table per fill."""
-        self.emptied: dict[str, str] = {}
-        """Each table the walk's own cleanup emptied, with the revision whose cleanup first
-        emptied it; a refused row there leaves the table as it is."""
+        self.emptied: dict[int, str] = {}
+        """The oid of each table the walk's own cleanup emptied (and of the partition root of an
+        emptied partition), with the revision whose cleanup first emptied it; a refused row there
+        leaves the table as it is."""
         self._version_table = version_table
         self._counter = itertools.count(1)
 

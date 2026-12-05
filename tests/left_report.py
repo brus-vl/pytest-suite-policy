@@ -48,11 +48,15 @@ def key_line(
     target_emptied_at: str | None = None,
 ) -> str:
     """The key sentence; ``target_emptied_at`` adds the suffix naming the revision whose cleanup
-    emptied the table at the end of the chain."""
+    emptied the table at the end of the chain, and the clause that says the table is no longer
+    checked for lost data."""
     suffix = (
         ""
         if target_emptied_at is None
-        else f", as the check's own cleanup emptied it at revision {target_emptied_at}"
+        else (
+            f", as the check's own cleanup emptied it at revision {target_emptied_at},"
+            f" so {table} is not checked for lost data from here on"
+        )
     )
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at(revisions)}, since its keys need "

@@ -994,6 +994,54 @@ def test_a_table_created_after_the_walk_emptied_the_singleton_its_key_needs_is_l
     assert left_lines(again) == left_lines(result), "the same lines on every run"
 
 
+def test_a_table_left_for_the_emptied_singleton_is_not_checked_for_lost_data_and_the_line_says_so(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The documented limit. ``child`` is left at 0003 and again at 0004 because the walk emptied
+    ``app_state`` at 0002, so it holds no rows; 0004's downgrade drops and recreates it, which
+    would destroy rows if it had any, and the walk cannot see that. The chain passes, and the line
+    for ``child`` names the emptying and says the table is no longer checked for lost data."""
+    recreated = (
+        "create table child (id integer primary key,"
+        " state_id integer not null references app_state (id))"
+    )
+    widened_child = Rev(
+        "0004",
+        ("0003",),
+        upgrade=sql("alter table child add column note text"),
+        downgrade=sql("drop table child") + "\n" + sql(recreated),
+        file="0004_child_note.py",
+    )
+    guarded_child = Rev(
+        "0003",
+        ("0002",),
+        upgrade=sql(recreated),
+        downgrade=refusing_rows("child") + "\n" + sql("drop table child"),
+        file="0003_child.py",
+    )
+    chain = (
+        singleton_rev("0001", (), CHECK),
+        widening_rev("0002", ("0001",), refusing=True),
+        guarded_child,
+        widened_child,
+    )
+
+    _, result = _passes(with_urls, chain)
+
+    assert left_lines(result) == [
+        refused_line(STATE, ["0001", "0002"], "only_one"),
+        refused_line(STATE, ["0002", "0003", "0004"], "only_one", state=emptied_state("0002")),
+        key_line("public.child", ["0003", "0004"], STATE, target_emptied_at="0002"),
+    ]
+    (line,) = [
+        line for line in left_lines(result) if line.startswith("DEVIATION: stairway: public.child")
+    ]
+    assert line.endswith(
+        "as the check's own cleanup emptied it at revision 0002,"
+        " so public.child is not checked for lost data from here on"
+    )
+
+
 def test_the_same_chain_fails_when_the_singleton_is_empty_for_a_reason_of_the_chain_itself(
     with_urls: pytest.Pytester,
 ) -> None:

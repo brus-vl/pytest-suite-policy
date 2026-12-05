@@ -194,7 +194,8 @@ def test_a_key_line_names_the_revision_whose_cleanup_emptied_the_end_of_the_chai
         key_line(child, ["0003"], STATE, target_emptied_at="0002")
     ]
     assert left_deviations([_key("0003", table=child, target_emptied_at="0002")])[0].endswith(
-        ", as the check's own cleanup emptied it at revision 0002"
+        ", as the check's own cleanup emptied it at revision 0002,"
+        " so public.child is not checked for lost data from here on"
     )
 
 
@@ -239,3 +240,13 @@ def test_key_records_that_differ_only_in_the_targets_emptying_are_separate_lines
 def test_a_left_record_carries_the_targets_emptying_and_it_defaults_to_none() -> None:
     assert Left("0001", STATE, "refused", "only_one", None).target_emptied_at is None
     assert Left("0003", "public.child", "key", STATE, None, "0002").target_emptied_at == "0002"
+
+
+def test_the_lost_data_clause_names_the_left_table_and_not_the_end_of_the_chain() -> None:
+    (line,) = left_deviations([_key("0003", table="public.other_child", target_emptied_at="0001")])
+
+    assert line.endswith(
+        "as the check's own cleanup emptied it at revision 0001,"
+        " so public.other_child is not checked for lost data from here on"
+    )
+    assert "so public.app_state is not checked" not in line

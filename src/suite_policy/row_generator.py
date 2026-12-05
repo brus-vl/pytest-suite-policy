@@ -63,11 +63,17 @@ class RowsMoved(RuntimeError):
 
 @dataclass(frozen=True)
 class Left:
-    """A table one fill left as the upgrade left it, and why."""
+    """A table one fill left as it was, and why."""
 
     revision: str
     table: str
-    reason: str
+    """``schema.table``."""
+    cause: str
+    """``"refused"``: the database refused the check's row; ``"key"``: a not-null key needs a new row
+    its referenced table does not take; ``"hook"``: the hook answered an empty list."""
+    detail: str
+    """The constraint the database reported (``refused``), the referenced table (``key``), or
+    empty (``hook``)."""
 
 
 class RowsKept(RuntimeError):
@@ -147,7 +153,9 @@ class RowGenerator:
     def __init__(self, rows_for: RowsFor, version_table: str) -> None:
         self._rows_for = rows_for
         self.left: list[Left] = []
-        """Every table a fill left as the upgrade left it, in the order the tables were met."""
+        """Every table a completed fill left as it was, at most once per table per fill."""
+        self.emptied: set[str] = set()
+        """Tables the walk's own cleanup emptied; a refused row there leaves them as they are."""
         self._version_table = version_table
         self._counter = itertools.count(1)
 
@@ -592,8 +600,8 @@ def _referenced_row(
 
 
 def _own_deferrable_keys(connection: Connection, table: str) -> list[str]:
-    """The schema-qualified names of the deferrable unique, primary-key and exclusion constraints
-    of ``table`` and of its partitions."""
+    """The schema-qualified, quoted names of the deferrable unique, primary-key and exclusion
+    constraints of ``table`` and of all its partitions, at every level."""
     raise NotImplementedError
 
 

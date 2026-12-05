@@ -1,4 +1,4 @@
-# Stairway: tables a revision seeds itself (0.8.1)
+# Stairway: tables that take no more rows (0.8.1)
 
 ## Task and why
 
@@ -10,69 +10,123 @@ rejected, and any row it gives is refused the same way. A later revision that al
 makes it "changed", so it is filled and fails too.
 
 The fix: the check still tries its row in every table it fills today, and leaves a table as it is only when the
-table already holds rows and the database refuses the check's row on one of the table's own unique, primary-key,
-check or exclusion constraints. An empty list from the hook means "leave this table as the revision left it".
-Both are printed in the report.
+table already holds rows and the database refuses the check's generated row on one of the table's own unique,
+primary-key, check or exclusion constraints. An empty list from the hook means "leave this table as it is". Every
+table left is named in the report.
 
 ## Contract (interface)
 
 Stubs (bodies to come):
 
 - `src/suite_policy/row_generator.py`
-  - `Left` — frozen dataclass `(revision: str, table: str, reason: str)`: a table one fill left as it was, and why.
-  - `RowGenerator.left` — `list[Left]`, appended by every `fill`, in the order the tables were met.
-  - `_own_deferrable_keys(connection, table) -> list[str]` — the schema-qualified names of the deferrable unique,
-    primary-key and exclusion constraints of `table` and of its partitions.
+  - `Left` — frozen dataclass `(revision: str, table: str, cause: str, detail: str)`: a table one fill left as it
+    was. `cause` is `"refused"` (S2; `detail` is the constraint name the database reported), `"key"` (S9; `detail`
+    is the referenced table, `schema.table`) or `"hook"` (S6; `detail` is empty). `table` is `schema.table`.
+  - `RowGenerator.left` — `list[Left]`, appended by every fill that completes, at most one entry per table per
+    fill, in the order the tables were chosen.
+  - `RowGenerator.emptied` — `set[str]`: the tables the walk's own cleanup emptied (second stage), which S2 treats
+    as holding rows. The walk adds to it; the generator only reads it.
+  - `_own_deferrable_keys(connection, table) -> list[str]` — the schema-qualified, quoted names of the deferrable
+    unique, primary-key and exclusion constraints of `table` and of all its partitions, at every level.
+- `src/suite_policy/migration_check.py`
+  - `left_deviations(left: Sequence[Left]) -> list[str]` — the report lines of S7, one per `(cause, table,
+    detail)`, in the order each first appeared.
 - `RowGenerator.fill`, `tables_to_fill`, `Inserted`, `delete_inserted` keep their signatures.
 
 **Fill transactions** (amends "Fill and cleanup transactions" of the generic-migration-check plan). One fill is
-still one transaction under `SET CONSTRAINTS ALL DEFERRED`. Each table's rows — and the rows of any referenced table
-filled first for them — are inserted inside a savepoint of their own. Before the savepoint is released, the
-table's own deferrable unique, primary-key and exclusion constraints are set `IMMEDIATE` and back to `DEFERRED`, so a
-refusal they would give at commit arrives inside the savepoint. Foreign keys stay deferred, so a cycle of deferrable
-keys still closes at commit.
+still one transaction under `SET CONSTRAINTS ALL DEFERRED`. Each table's rows are inserted inside a savepoint of
+their own; a referenced table filled first for them gets a nested savepoint inside it. Before a savepoint is
+released, `_own_deferrable_keys` of its table are set `IMMEDIATE` and back to `DEFERRED`, so a refusal they would
+give at commit arrives inside the savepoint. Foreign keys stay deferred, so a cycle of deferrable keys still closes
+at commit. A savepoint rolled back takes with it every row put in inside it, and the entries of `inserted` added
+inside it.
 
 **Read order.** The decision to leave a table and the text that explains it come from the same error: its
-SQLSTATE, the table its diagnostics name, and its constraint name.
+SQLSTATE and its constraint name, checked against the catalogue for the table being filled.
 
 ## Acceptance criteria
 
 S1. Which tables are filled is unchanged: every table the revision created (by name or anew under an old one) or
     changed, and every empty table, never the version table or a partition, in key order. A table the revision
     created and seeded is still chosen.
-S2. When the database refuses a row the check generated (the hook answered `None`) with a unique violation, a check violation or an exclusion violation,
-    the table its diagnostics name is the table being filled or one of its partitions, and that table held at least
-    one row before this fill: the table's rows from this fill (and any referenced rows put in for them inside its
-    savepoint) are rolled back, nothing of them is recorded for cleanup, the fill goes on with the next table, and
-    the walk goes on.
-S3. The same refusal on a table that held no rows before the fill fails step `rows` naming the table and the
-    database's error, as at 0.8.0. A row the hook gave that the database refuses fails step `rows` as at 0.8.0,
-    whatever the constraint and whether or not the table held rows: the product chose that row, and an empty list
-    is its way to leave the table (S6).
-S4. A not-null violation, a foreign key violation or any other error fails step `rows` as at 0.8.0, whether or not
-    the table held rows.
-S5. A deferrable primary key, unique or exclusion constraint (`DEFERRABLE INITIALLY DEFERRED` included) refuses inside
-    the table's savepoint, so S2 and S3 hold for it too. A cycle of deferrable foreign keys closed by the hook's
-    rows still fills.
-S6. A hook answer of an empty list for a table leaves that table unfilled: nothing is inserted or recorded for it,
-    and the fill goes on. `None` still means "generate one row"; every other answer is checked as at 0.8.0.
-S7. The report prints, for every table left as it was, one deviation line naming the revision, the table and why:
-    - refused (S2): `DEVIATION: stairway: revision <rev>: <table> was left as the upgrade left it, since the
-      database refused the check's row (<constraint or error>); give rows through the hook
-      pytest_suite_migration_rows to cover it`;
-    - by the hook (S6): `DEVIATION: stairway: revision <rev>: the hook pytest_suite_migration_rows gave no rows for
-      <table>, so it was left as the upgrade left it`.
+S2. A table chosen for the fill is left as it was when all of these hold:
+    - the row refused is one the check generated (the hook answered `None` for the table);
+    - the SQLSTATE is a unique violation (23505), a check violation (23514) or an exclusion violation (23P01);
+    - the error names a constraint, and that constraint is a unique, primary-key, check or exclusion constraint of
+      the table being filled or of one of its partitions (at any level) — not of a domain, not of another table;
+    - the table, read through itself with its partitions and inheriting children, holds at least one row when its
+      savepoint opens, or the walk's own cleanup emptied it earlier (`RowGenerator.emptied`).
+    Then its savepoint is rolled back, nothing of it is recorded for cleanup, one `Left(cause="refused")` is
+    appended, the fill goes on with the next table, and the walk goes on.
+S3. Any refusal that misses one of S2's conditions fails step `rows` naming the table and the database's error, as
+    at 0.8.0: a refusal on a table that holds no rows; a refused row the hook gave; "no partition of relation …
+    found for row" (23514 without a constraint); a domain's check; a constraint of another table (a trigger
+    writing elsewhere); a not-null or foreign key violation; any other error. An empty list is the product's way
+    to leave a table (S6).
+S4. Failures that are not refusals by the database fail `rows` as at 0.8.0 on any table: an insert that returns no
+    row (D26), a hook that raises or gives rows that are not mappings (D18), a cycle of not-null keys.
+S5. A deferrable primary key, unique or exclusion constraint (`DEFERRABLE INITIALLY DEFERRED` included), on the table
+    or on any of its partitions, refuses inside the table's savepoint, so S2 and S3 hold for it. A constraint name
+    that needs quoting works. A cycle of deferrable foreign keys closed by the hook's rows still fills.
+S6. A hook answer of an empty list for a table leaves it unfilled: nothing is inserted or recorded for it, one
+    `Left(cause="hook")` is appended, and the fill goes on. `None` still means "generate one row"; any other
+    answer is checked as at 0.8.0.
+S7. The report prints, after the stairway's other deviations, one line per table and cause (and constraint or
+    referenced table), listing the revisions in order:
+    - refused: `DEVIATION: stairway: <table> was left as it was at revision <rev>[, <rev>…], since the database
+      refused the check's row on <constraint>; if it can take no more rows, answer [] for it from the hook
+      pytest_suite_migration_rows, otherwise give a row it accepts`;
+    - key: `DEVIATION: stairway: <table> was left as it was at revision <rev>[, …], since its key to <target> needs
+      a new row there, which <target> does not take`;
+    - hook: `DEVIATION: stairway: the hook pytest_suite_migration_rows gave no rows for <table> at revision
+      <rev>[, …], so it was left as it was`.
+    "revision" becomes "revisions" for more than one. A fill and the refill after the same revision's re-upgrade
+    add the revision once. Lines from a forward-only revision's fill are printed; a fill that fails `rows` adds
+    none (its transaction is rolled back, and the failure says what happened). The same chain prints the same
+    lines in the same order on every run.
 S8. A table left as it was takes part in downgrade, re-upgrade and the model comparison like any other. Its rows
-    count as before: rows a revision seeded into a table it created are that revision's own to drop; every row of a
-    table that existed before the revision counts. In particular, for a revision that creates a singleton table
-    (primary key `id`, `CHECK (id = 1)`) and seeds its row:
-    - a downgrade that drops the table passes, with no lost data and no refusal;
+    count as before: rows a revision seeded into a table it created are that revision's own; every row of a table
+    that existed before the revision counts. For a revision that creates a singleton table (primary key `id`,
+    `CHECK (id = 1)`, or an exclusion constraint that admits one row) and seeds its row:
+    - a downgrade that drops the table passes, with no lost data and no refusal, and one refused line;
     - a downgrade that refuses while the table holds rows passes after the second cleanup stage, with 2 refusals;
-    - a later revision that adds a column to that table passes, leaving it as it was, and a downgrade of that later
-      revision that drops the table's data would still fail as lost data.
-S9. A later table whose foreign key points at a table left as it was takes one of its existing rows.
-S10. README ("The stairway" step 2, the hook, the limits) and CHANGELOG (0.8.1) state the behaviour; the version is
-     0.8.1.
+      the first stage has nothing of the singleton to remove, and removes only the rows of other tables of the
+      same fill;
+    - a later revision that adds a column to the singleton passes, leaving it as it was; a downgrade of that later
+      revision that drops the table's data still fails as lost data;
+    - when that later revision's downgrade refuses and the second stage empties the singleton, the refill after
+      the re-upgrade and every later fill leave it empty (S2, emptied by the walk) instead of failing.
+S9. A not-null foreign key whose referenced table takes no new row — the fill there was left by S2, or the hook
+    answered `[]` for it — when the referencing table needs one (a one-to-one key with no free referenced row, or
+    an empty referenced table): the referencing table is left as it was, with one `Left(cause="key")`, if it
+    holds rows (S2's last condition); otherwise `rows` fails naming the referencing table and saying the
+    referenced table takes no new row. The referenced table gets no `Left` of its own for that attempt. A
+    referencing table whose key can use an existing referenced row takes it.
+S10. Unique columns of types without room (boolean, enum, smallint that wraps, short text, times): a table changed
+     by a later revision whose generated value collides with the check's own earlier row is left as it was under
+     S2, with the refused line. This supersedes "Keys and their scope" of the generic-migration-check plan, the
+     sentence "a unique constraint on one fails `rows` as in 25 unless the hook covers it", for tables that hold
+     rows; a table that holds none still fails `rows`.
+S11. README ("The stairway" step 2, the hook, the limits), the `row_generator` module docstring and CHANGELOG
+     (0.8.1) state the behaviour; the CHANGELOG says that an empty list from the hook is no longer an error. The
+     version is 0.8.1.
+
+## Superseded statements and oracle tests
+
+| Old statement | Where | Now |
+|---|---|---|
+| "An empty list … fail step `rows`" (hook) | generic-migration-check plan, Contract hook bullet and criterion 27; README hook paragraph | S6 |
+| "a unique constraint on one fails `rows` as in 25 unless the hook covers it" | generic-migration-check plan, "Keys and their scope" | S10 |
+| "every table … gets one row" | generic-migration-check plan, criterion 24 | S1–S2, S6, S9: chosen tables still get a row unless left, and each left one is reported |
+| "A table neither the generator nor the hook can fill is never skipped" | `row_generator` module docstring | S2, S6, S9 |
+
+Oracle tests whose outcome changes (oracle migrations, each with a blind pass and red-before):
+
+- `tests/test_stairway_rows.py::test_an_empty_list_from_the_hook_fails_the_rows_step_naming_the_table` — S6.
+- `tests/test_row_generator.py::test_a_hook_that_answers_with_no_rows_fails_the_fill_and_leaves_the_table_empty`
+  — S6.
+- `tests/test_stairway_rows.py::test_a_unique_column_of_a_type_without_room_for_it_fails_when_the_table_is_filled_again`
+  — S10.
 
 ## Requirements checklist
 
@@ -81,12 +135,14 @@ S10. README ("The stairway" step 2, the hook, the limits) and CHANGELOG (0.8.1) 
 | A seeded singleton does not fail a correct chain | S2, S8 |
 | Seeded lookup tables keep the check's row | S1, S2 (a table that takes the row is filled) |
 | A singleton changed by a later revision does not fail | S1, S2, S8 |
+| A singleton emptied by the walk's own cleanup does not fail later | S2, S8 |
+| A child keyed one-to-one to a singleton does not fail | S9 |
 | Late (deferred) refusals count the same | S5 |
 | Real fill errors still fail | S3, S4 |
 | The product can say "leave this table" | S6 |
-| Nothing is left unseen | S7 |
-| The rest of the walk still covers the table | S8, S9 |
-| Documented | S10 |
+| Nothing is left unseen, and the advice works | S7 |
+| The rest of the walk still covers the table | S8 |
+| Documented | S11 |
 
 ## Intent checklist diff
 
@@ -95,33 +151,44 @@ The blind checklist (20 items) against the criteria:
 | Item | Covered by / out of scope |
 |---|---|
 | 1 a correct singleton chain passes | S2, S8 |
-| 2 other tables as strict as before | S1, S2 (only refused tables that held rows are left) |
+| 2 other tables as strict as before | S1, S2 (only refused tables that hold rows are left) |
 | 3 both conditions; an empty table that refuses fails | S2, S3 |
-| 4 deferred refusals; the right table; other tables' rows kept | S5; S2 (diagnostics name the table; the savepoint is per table) |
-| 5, 6 not-null, foreign key and other errors fail | S4 |
+| 4 deferred refusals; the right table; other tables' rows kept | S5; S2 (the constraint is checked against the table); the savepoint is per table |
+| 5, 6 not-null, foreign key and other errors fail | S3, S4 |
 | 7 no traces of the attempt | S2 (rolled back to the table's savepoint) |
 | 8 every left table in the report | S7 |
-| 9 visible in a green run | S7: deviations are printed in the report of every run (README says so, S10) |
-| 10, 11 the hook's empty list; told apart in the report | S6, S7 (two different lines) |
-| 12 hook rows refused still fail | S3 (added after the checklist) |
-| 13 other wrong hook answers still fail | S6 |
+| 9 visible in a green run | S7: deviations are printed in the report of every run (README says so, S11) |
+| 10, 11 the hook's empty list; told apart in the report | S6, S7 (separate lines) |
+| 12 hook rows refused still fail | S3 |
+| 13 other wrong hook answers still fail | S6, S4 |
 | 14 downgrade, re-upgrade, comparison still run | S8 |
 | 15 rows of an earlier table count; seeded rows of a created table are the revision's own | S8 |
 | 16 the decision holds for one revision only | S1 (chosen afresh at every revision) |
-| 17 refusal cleanup with a left table | S8 (second stage empties it; 2 refusals) |
-| 18 a business CHECK refusing a generated value on a table that holds rows is now left, not failed | accepted cost: the table is named in the report (S7) with the hook hint; generated keys start above the small keys products seed, so a key collision with a seed does not happen by chance |
-| 19 the same chain gives the same report | the generator's values come from one counter per walk, so the attempts are the same each run |
-| 20 README and CHANGELOG; the empty list is no longer an error | S10; the CHANGELOG says so; a patch version, since a correct chain failed at 0.8.0 |
+| 17 refusal cleanup with a left table | S8 |
+| 18 a business CHECK or a type without room refusing a generated value on a table that holds rows is now left | accepted cost, S10: the table is named with the advice (S7), and it keeps the check's earlier row or the revision's seeds |
+| 19 the same chain gives the same report | S7 |
+| 20 README and CHANGELOG; the empty list is no longer an error | S11; a patch version, since a correct chain failed at 0.8.0 |
 
 ## Assumptions made
 
 | Assumption | Rests on | Consequence |
 |---|---|---|
-| The skip is keyed on "held rows before this fill", not on who put them in | D14/D21 identity rules make "created by this revision" a separate read; the singleton changed by a later revision is the same failure | One read (`_empty` before the insert) decides it |
-| A refusal counts only when its diagnostics name the table being filled or its partition | `_table_named` already reads the table from the error's diagnostics (row_generator.py) | A refusal on a referenced table filled for it is judged in that table's own savepoint |
-| Check constraints are never deferrable in PostgreSQL, so only unique, primary-key and exclusion constraints are set `IMMEDIATE` | PostgreSQL documentation on `SET CONSTRAINTS` | Foreign keys stay deferred |
-| Report lines are deviations | the stairway's existing deviations (forward-only, deliberate drops) | A skipped table is visible in every run's report |
-| No new setting | minimalism; the hook already gives per-table control | — |
+| "Holds rows" is read through the table as filled, with partitions and inheriting children, when its savepoint opens | `_empty` in `row_generator.py` reads the table without `ONLY`, as `tables_to_fill` does; a table filled earlier in the same fill counts its rows | One read per table, before its own insert |
+| The constraint must belong to the table or its partitions, by name and relation in `pg_constraint` | `_table_named` already reads the error's diagnostics; a domain check and "no partition found" carry no such constraint | Those still fail `rows` |
+| Check constraints are never deferrable in PostgreSQL, so only unique, primary-key and exclusion constraints are set `IMMEDIATE` | PostgreSQL documentation, `SET CONSTRAINTS` | Foreign keys stay deferred |
+| A table the walk's own second cleanup stage emptied counts as holding rows | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data | The table stays empty for the rest of the walk, reported |
+| Report lines are deviations, aggregated per table and cause | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table and cause |
+| No new setting | minimalism; the hook gives per-table control | — |
+
+## NFRs
+
+- Time: per chosen table, one savepoint, one catalogue read for its deferrable keys, two `SET CONSTRAINTS`, and on a
+  refusal one catalogue read for the constraint. This is small against a revision's upgrade and downgrade; the
+  stairway's budget (criteria 32/33 of the old plan) is unchanged, and the existing budget tests stay green.
+- Compatibility: a patch release. Chains that failed `rows` at 0.8.0 for a table that holds rows and refuses a
+  generated row now pass with a deviation; an empty list from the hook is no longer an error. No passing chain
+  starts failing.
+- Report volume: at most one line per left table, cause and constraint, whatever the length of the chain.
 
 ## Decided during implementation
 
@@ -132,10 +199,11 @@ The blind checklist (20 items) against the criteria:
 
 - Data-only revisions, and downgrades that delete or rewrite rows without dropping a table or column (unchanged
   limit).
-- A table whose upgrade seeds rows that no generated or hook row can join and that holds no rows yet: it still
-  fails `rows` (S3); the product gives rows through the hook.
+- A table created empty that can only take rows a later revision of the product puts in (a singleton seeded by a
+  later revision): its generated row is refused while it holds no rows, so `rows` fails at the creating revision
+  (S3). The product answers `[]` for it from the hook; a row from the hook would collide with the later seed.
 
 ## Size
 
-Small: `row_generator.py` (`fill`, `_fill_table`, `_ask`), `migration_check.py` (deviation lines), README,
-CHANGELOG, version.
+Small: `row_generator.py` (`fill`, `_fill_table`, `_key_values`, `_ask`), `migration_check.py` (the walk's emptied
+tables and the report lines), README, CHANGELOG, version.

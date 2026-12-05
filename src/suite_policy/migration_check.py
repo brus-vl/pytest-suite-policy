@@ -47,7 +47,7 @@ from suite_policy.settings import Settings
 if TYPE_CHECKING:
     import psycopg
 
-    from suite_policy.row_generator import Inserted, RowGenerator
+    from suite_policy.row_generator import Inserted, Left, RowGenerator
     from suite_policy.schema_snapshot import Connection, Contents, Holdings, Snapshot
 
 DEVIATION_PROPERTY = "suite_migration_deviation"
@@ -724,6 +724,12 @@ class _Walk:
 
 
 DEFAULT_VERSION_TABLE = "public.alembic_version"
+
+
+def left_deviations(left: Sequence[Left]) -> list[str]:
+    """The report lines for the tables fills left as they were: one per table and cause (and
+    constraint or referenced table), listing the revisions, in the order each first appeared."""
+    raise NotImplementedError
 
 
 def _raised(tried: Sequence[str]) -> str:

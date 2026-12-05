@@ -775,7 +775,8 @@ def _left_line(
             + (
                 ""
                 if target_emptied_at is None
-                else f", as the check's own cleanup emptied it at revision {target_emptied_at}"
+                else f", as the check's own cleanup emptied it at revision {target_emptied_at}, so "
+                f"{table} is not checked for lost data from here on"
             )
         )
     return (

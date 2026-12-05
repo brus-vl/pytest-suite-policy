@@ -527,6 +527,10 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
   the rights of the table's owner, which the check does not take.
 - A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
+- Once a refused downgrade makes the check empty a seeded table that refuses every generated row (a singleton,
+  say), that table stays empty for the rest of the walk, and the tables created later with a key that may not be
+  null pointing at it are left unfilled: their later downgrades are not checked for lost data, and the report
+  says so on their line. A hook row the emptied table accepts (`pytest_suite_migration_rows`) avoids it.
 - A table a revision creates empty and only a later revision seeds (a singleton, say) refuses the check's row while
   it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
   `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.

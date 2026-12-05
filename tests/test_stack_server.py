@@ -30,8 +30,8 @@ ONE_TEST = "import pytest\n\n@pytest.mark.unit\ndef test_x():\n    assert True\n
 @pytest.mark.parametrize(
     ("folder", "project"),
     [
-        ("modus-run", "modus-run"),
-        ("Family Budget", "familybudget"),
+        ("demo-run", "demo-run"),
+        ("My Project", "myproject"),
         ("_lint.configs-5266ea", "lintconfigs-5266ea"),
         ("--draft", "draft"),
     ],
@@ -42,27 +42,27 @@ def test_a_folder_is_named_as_compose_names_its_project(folder: str, project: st
 
 @pytest.mark.unit
 def test_the_stack_is_the_compose_project_and_else_the_folder() -> None:
-    root = Path("/work/Family Budget")
-    assert expected_stack({"COMPOSE_PROJECT_NAME": "budget-a"}, root) == "budget-a"
-    assert expected_stack({"COMPOSE_PROJECT_NAME": "  "}, root) == "familybudget"
-    assert expected_stack({}, root) == "familybudget"
+    root = Path("/work/My Project")
+    assert expected_stack({"COMPOSE_PROJECT_NAME": "project-a"}, root) == "project-a"
+    assert expected_stack({"COMPOSE_PROJECT_NAME": "  "}, root) == "myproject"
+    assert expected_stack({}, root) == "myproject"
 
 
 @pytest.mark.unit
 def test_a_server_that_names_no_stack_is_refused() -> None:
     with pytest.raises(ForeignServer, match="names no compose stack"):
-        require_stack("", "budget-a", "postgresql://localhost/postgres")
+        require_stack("", "project-a", "postgresql://localhost/postgres")
 
 
 @pytest.mark.unit
 def test_a_server_of_another_stack_is_refused_by_both_names() -> None:
-    with pytest.raises(ForeignServer, match=r"'budget-b'.*'budget-a'"):
-        require_stack("budget-b", "budget-a", "postgresql://postgres/postgres")
+    with pytest.raises(ForeignServer, match=r"'budget-b'.*'project-a'"):
+        require_stack("budget-b", "project-a", "postgresql://postgres/postgres")
 
 
 @pytest.mark.unit
 def test_the_checkouts_own_stack_passes() -> None:
-    require_stack("budget-a", "budget-a", "postgresql://postgres/postgres")
+    require_stack("project-a", "project-a", "postgresql://postgres/postgres")
 
 
 @pytest.mark.integration

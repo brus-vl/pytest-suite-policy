@@ -44,7 +44,7 @@ def test_two_currencies(suite_connection):
 
 
 @pytest.fixture
-def casino(with_base: pytest.Pytester) -> pytest.Pytester:
+def sample_project(with_base: pytest.Pytester) -> pytest.Pytester:
     with_base.makefile(".py", migrate=MIGRATE)
     migrate = f"{shlex.quote(sys.executable)} migrate.py"
     with_base.makeini(
@@ -54,19 +54,19 @@ def casino(with_base: pytest.Pytester) -> pytest.Pytester:
 
 
 def test_a_count_over_the_whole_table_passes_quietly_and_fails_in_the_noisy_run(
-    casino: pytest.Pytester,
+    sample_project: pytest.Pytester,
 ) -> None:
-    casino.makeconftest(NOISE)
-    casino.makepyfile(COUNTS_THE_WHOLE_TABLE)
-    casino.runpytest_subprocess().assert_outcomes(passed=1)
-    noisy = casino.runpytest_subprocess("--suite-noise")
+    sample_project.makeconftest(NOISE)
+    sample_project.makepyfile(COUNTS_THE_WHOLE_TABLE)
+    sample_project.runpytest_subprocess().assert_outcomes(passed=1)
+    noisy = sample_project.runpytest_subprocess("--suite-noise")
     noisy.assert_outcomes(failed=1)
     noisy.stdout.fnmatch_lines(["*noisy run: reference data checked after every test*currency*"])
 
 
-def test_the_noisy_run_needs_the_product_hook(casino: pytest.Pytester) -> None:
-    casino.makepyfile(COUNTS_THE_WHOLE_TABLE)
-    result = casino.runpytest_subprocess("--suite-noise")
+def test_the_noisy_run_needs_the_product_hook(sample_project: pytest.Pytester) -> None:
+    sample_project.makepyfile(COUNTS_THE_WHOLE_TABLE)
+    result = sample_project.runpytest_subprocess("--suite-noise")
     assert result.ret == pytest.ExitCode.USAGE_ERROR
     result.stderr.fnmatch_lines(["*needs the product's pytest_suite_reference_noise*"])
 
@@ -89,10 +89,10 @@ def test_the_noisy_run_needs_the_template(with_base: pytest.Pytester) -> None:
     ],
 )
 def test_deleting_or_rewriting_reference_rows_fails(
-    casino: pytest.Pytester, statement: str, message: str
+    sample_project: pytest.Pytester, statement: str, message: str
 ) -> None:
-    casino.makeconftest(NOISE)
-    casino.makepyfile(
+    sample_project.makeconftest(NOISE)
+    sample_project.makepyfile(
         f"""
         import pytest
         from sqlalchemy import text
@@ -102,14 +102,14 @@ def test_deleting_or_rewriting_reference_rows_fails(
             suite_connection.execute(text("{statement}"))
         """
     )
-    result = casino.runpytest_subprocess("--suite-noise")
+    result = sample_project.runpytest_subprocess("--suite-noise")
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines([f"*changed reference data: {message}*"])
 
 
-def test_a_test_only_row_under_its_own_key_is_allowed(casino: pytest.Pytester) -> None:
-    casino.makeconftest(NOISE)
-    casino.makepyfile(
+def test_a_test_only_row_under_its_own_key_is_allowed(sample_project: pytest.Pytester) -> None:
+    sample_project.makeconftest(NOISE)
+    sample_project.makepyfile(
         """
         import pytest
         from sqlalchemy import text
@@ -122,14 +122,14 @@ def test_a_test_only_row_under_its_own_key_is_allowed(casino: pytest.Pytester) -
             ) == 42
         """
     )
-    casino.runpytest_subprocess("--suite-noise").assert_outcomes(passed=1)
+    sample_project.runpytest_subprocess("--suite-noise").assert_outcomes(passed=1)
 
 
 def test_a_committed_test_is_checked_before_the_database_is_copied_back(
-    casino: pytest.Pytester,
+    sample_project: pytest.Pytester,
 ) -> None:
-    casino.makeconftest(NOISE)
-    casino.makepyfile(
+    sample_project.makeconftest(NOISE)
+    sample_project.makepyfile(
         """
         import pytest
         from sqlalchemy import text
@@ -140,6 +140,6 @@ def test_a_committed_test_is_checked_before_the_database_is_copied_back(
                 connection.execute(text("DELETE FROM currency WHERE code = 'XN1'"))
         """
     )
-    result = casino.runpytest_subprocess("--suite-noise", "-n", "2")
+    result = sample_project.runpytest_subprocess("--suite-noise", "-n", "2")
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(["*currency: 1 reference rows deleted or rewritten*"])

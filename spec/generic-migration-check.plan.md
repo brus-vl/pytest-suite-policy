@@ -122,7 +122,7 @@ Stub files:
   `RunnerGone`, `main`.
 - `src/suite_policy/schema_snapshot.py` — `Snapshot`, `Holdings`, `read_schema`, `schema_differences`,
   `read_holdings`, `read_contents`, `lost_data`, `tables_of`.
-- `src/suite_policy/row_generator.py` — `RowsFor`, `CannotFill`, `RowsMoved`, `Inserted`, `RowGenerator`,
+- `src/suite_policy/row_generator.py` — `RowsFor`, `CannotFill`, `RowsMoved`, `RowsKept`, `Inserted`, `RowGenerator`,
   `delete_inserted`,
   `empty_tables`.
 
@@ -446,8 +446,9 @@ Messages, the runner, time
     its id and file, lists the revisions after it that were not checked, and, when the walk emptied tables earlier,
     which tables at which revision. A failure of no revision (`setup` before the chain is read, `one_head`,
     `comparison`) shows the configuration file instead, and `one_head` and `comparison` name the heads. Steps are
-    `setup`, `upgrade`, `rows`, `downgrade`, `re-upgrade` and `comparison`. A cleanup after a refusal that fails, or
-    finds fewer of its rows than it put in, fails `downgrade` saying so.
+    `setup`, `upgrade`, `rows`, `downgrade`, `re-upgrade` and `comparison`. A cleanup after a refusal that fails, finds a
+    row it put in still there after deleting it, or finds a row of a table without a key not where the fill left
+    it, fails `downgrade` saying so; a keyed row already gone is counted and reported, not a failure (D25).
 32. The budget of `stairway` and of `models_match` is the `migration` budget times the number of revisions, times
     `SUITE_BUDGET_FACTOR`. When the time since the run started plus the hard limit would exceed
     `suite_database_stale_hours`, `setup` fails naming that setting. The report prints one line per run with the

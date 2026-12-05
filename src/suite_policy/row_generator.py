@@ -336,21 +336,20 @@ def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> int
                     deleted = connection.execute(
                         f"delete from {scope}{_quoted(entry.table)} where {matched}", values
                     ).rowcount
-                    if deleted:
-                        continue
                     kept = connection.execute(
                         f"select 1 from {scope}{_quoted(entry.table)} where {matched}", values
                     ).fetchone()
                     if kept is not None:
                         raise RowsKept(
-                            f"{entry.table}: the delete of a row the fill put in removed nothing "
-                            "though the row is still there: a trigger or rule on the table kept it"
+                            f"{entry.table}: a row the fill put in is still there after its "
+                            "delete: a trigger or rule on the table kept it"
                         )
-                    gone += 1
+                    if not deleted:
+                        gone += 1
                 continue
             for relation, ctid in reversed(entry.rows):
                 deleted = connection.execute(
-                    f"delete from {_quoted(relation)} where ctid = %s::tid", (ctid,)
+                    f"delete from only {_quoted(relation)} where ctid = %s::tid", (ctid,)
                 ).rowcount
                 if deleted != 1:
                     raise RowsMoved(

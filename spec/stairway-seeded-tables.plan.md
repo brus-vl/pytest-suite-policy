@@ -19,14 +19,18 @@ table left is named in the report.
 Stubs (bodies to come):
 
 - `src/suite_policy/row_generator.py`
-  - `Left` — frozen dataclass `(revision: str, table: str, cause: str, detail: str, emptied_at: str | None)`: a
-    table one fill left as it was. Two independent facts:
+  - `Left` — frozen dataclass `(revision: str, table: str, cause: str, detail: str, emptied_at: str | None,
+    target_emptied_at: str | None)`: a table one fill left as it was. Two independent facts, and one more for
+    `key`:
     - why it was left — `cause` is `"refused"` (S2; `detail` is the constraint or unique index name the database
       reported), `"key"` (S9; `detail` is the table at the end of the key chain that takes no new row,
       `schema.table`) or `"hook"` (S6; `detail` is empty);
     - what "holds rows" rested on, for `refused` and `key` — `emptied_at` is `None` when the table held rows when
       its savepoint opened, and otherwise the revision `RowGenerator.emptied` held for its oid, read at the moment
-      of the decision; it is always `None` for `hook`.
+      of the decision; it is always `None` for `hook`;
+    - for `key`, `target_emptied_at` is the revision `RowGenerator.emptied` held for the table at the end of the
+      chain when that table counted as holding rows only because the walk emptied it, read at its refusal; `None`
+      otherwise and for the other causes.
     `table` is `schema.table`.
   - `RowGenerator.left` — `list[Left]`, appended by every fill that completes, at most one entry per table per
     fill, in the order the tables were chosen.
@@ -40,7 +44,7 @@ Stubs (bodies to come):
     unique, primary-key and exclusion constraints of `table` and of all its partitions, at every level.
 - `src/suite_policy/migration_check.py`
   - `left_deviations(left: Sequence[Left]) -> list[str]` — the report lines of S7, one per `(cause, table,
-    detail, emptied_at)`, in the order each first appeared; built from the `Left` records alone.
+    detail, emptied_at, target_emptied_at)`, in the order each first appeared; built from the `Left` records alone.
 - `RowGenerator.fill`, `tables_to_fill`, `Inserted`, `delete_inserted` keep their signatures.
 
 **Fill transactions** (amends "Fill and cleanup transactions" of the generic-migration-check plan). One fill is
@@ -85,15 +89,17 @@ S6. A hook answer of an empty list for a chosen table, at its own turn, leaves i
     is asked about only for another table's key (S9) makes that table take no new row and appends no `Left` for
     it. `None` still means "generate one row"; any other
     answer is checked as at 0.8.0.
-S7. The report prints, after the stairway's other deviations, one line per `(cause, table, detail, emptied_at)`,
+S7. The report prints, after the stairway's other deviations, one line per `(cause, table, detail, emptied_at,
+    target_emptied_at)`,
     listing the revisions in order. `<state>` is `as it was` when `emptied_at` is `None`, and `empty, as the
     check's own cleanup left it at revision <emptied-at>` otherwise:
     - refused: `DEVIATION: stairway: <table> was left <state> at revision <rev>[, <rev>…], since the database
       refused the check's row on <constraint>; if it can take no more rows, answer [] for it from the hook
       pytest_suite_migration_rows, otherwise give a row it accepts`;
     - key: `DEVIATION: stairway: <table> was left <state> at revision <rev>[, …], since its keys need a new row in
-      <target>, which <target> does not take`, where `<target>` is `detail`, the table at the end of the chain
-      (S9);
+      <target>, which <target> does not take[, as the check's own cleanup emptied it at revision <X>]`, where
+      `<target>` is `detail`, the table at the end of the chain (S9), and the bracketed part is printed when
+      `target_emptied_at` is `<X>`;
     - hook: `DEVIATION: stairway: the hook pytest_suite_migration_rows gave no rows for <table> at revision
       <rev>[, …], so it was left as it was`.
     "revision" becomes "revisions" for more than one. A fill and the refill after the same revision's re-upgrade
@@ -127,8 +133,12 @@ S9. A table V takes no new row in a fill when a row generated for it was refused
     V that holds no rows fails `rows` under S3, naming V.) When a chosen table T needs a new row in V — through a
     not-null foreign key with no free referenced row or an empty referenced table, directly or along a chain of
     such keys T → U → … → V:
-    - if T's rows are generated (the hook answered `None` for T) and T holds rows (S2's last condition), T is left
-      as it was with one `Left(cause="key", detail=V)`, its `emptied_at` set as in S2;
+    - if T's rows are generated (the hook answered `None` for T) and either T holds rows (S2's last condition) or
+      V takes no new row solely because the walk's own cleanup emptied it (V was refused while holding no rows,
+      counting only through `RowGenerator.emptied`), T is left as it was with one `Left(cause="key", detail=V)`,
+      its `emptied_at` set as in S2 and `target_emptied_at` set to the revision of V's emptying in the second
+      case. A V the chain itself left empty, or one the hook answered `[]` for, never leaves a T that holds no
+      rows;
     - otherwise `rows` fails naming T and saying that V takes no new row; this includes hook rows for T whose key
       still needs that row, as S2 says of hook rows.
     Tables between T and V get no `Left` for that attempt; V gets a `Left` only from its own attempt as a chosen
@@ -157,6 +167,7 @@ S11. README ("The stairway" step 2, the hook, the limits), the `row_generator` m
 | "A table that cannot be filled fails here" | README, "The stairway" step 2 | S2, S9, S10, the same narrowing |
 | "every table … gets one row" | generic-migration-check plan, criterion 24 | S1–S2, S6, S9: chosen tables still get a row unless left, and each left one is reported |
 | "A table neither the generator nor the hook can fill is never skipped" | `row_generator` module docstring | S2, S6, S9 |
+| "Asked once per table per fill" (hook) | generic-migration-check plan, Contract hook bullet; README hook paragraph | Decided during implementation, row 1 |
 
 Existing tests whose expected outcome changes:
 
@@ -215,8 +226,8 @@ What the feature must do (20 items), against the criteria:
 | The constraint must belong to the table or its partitions: by name and relation in `pg_constraint`, or as a unique index (`pg_index.indisunique`) of the table or a partition, whose name a unique violation reports when the index is not a constraint | `_table_named` already reads the error's diagnostics; a domain check and "no partition found" carry no such name | Those still fail `rows`; a singleton made with `CREATE UNIQUE INDEX … ((true))` is left like one made with a key |
 | A table that holds rows and whose not-null key needs a new row in a table that takes none is left (S9), though the database refused no row of its own | settled at plan approval; the alternative, failing with advice to answer `[]` for it, would make the product answer `[]` for every child of a singleton | Its line names the table at the end of the chain; hook rows for it still fail |
 | Check constraints are never deferrable in PostgreSQL, so only unique, primary-key and exclusion constraints are set `IMMEDIATE` | PostgreSQL documentation, `SET CONSTRAINTS` | Foreign keys stay deferred |
-| A table the walk's own second cleanup stage emptied counts as holding rows, recognised by oid | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data; the old plan's D14 judges "created" by identity, not name | The table stays empty for the rest of the walk; its line says the walk emptied it, from `Left.emptied_at` (S7); a table dropped and created anew is judged afresh |
-| Report lines are deviations, aggregated per `(cause, table, detail, emptied_at)` | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table, cause, detail and revision of emptying |
+| A table the walk's own second cleanup stage emptied counts as holding rows, recognised by oid | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data; the old plan's D14 judges "created" by identity, not name | The table counts as emptied until a fill puts a row into it (Decided 2); its line says the walk emptied it, from `Left.emptied_at` (S7); a table dropped and created anew is judged afresh |
+| Report lines are deviations, aggregated per `(cause, table, detail, emptied_at, target_emptied_at)` | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table, cause, detail and revision of emptying |
 | No new setting | minimalism; the hook gives per-table control | — |
 
 ## NFRs
@@ -229,13 +240,17 @@ What the feature must do (20 items), against the criteria:
 - Compatibility: a patch release. Chains that failed `rows` at 0.8.0 for a table that holds rows and refuses a
   generated row now pass with a deviation; an empty list from the hook is no longer an error. No passing chain
   starts failing.
-- Report volume: at most one line per `(cause, table, detail, emptied_at)`, whatever the length of the chain.
+- Report volume: at most one line per `(cause, table, detail, emptied_at, target_emptied_at)`, whatever the length
+  of the chain.
 
 ## Decided during implementation
 
 | # | Fork | Chosen | Why | Alternative | How to undo | Kind | Verdict |
 |---|---|---|---|---|---|---|---|
-| 1 | A table needed again in one fill for another table's key, after the hook already answered for it | The first answer holds for the whole fill: `[]` means it takes no new row (S9), `None` generates another row, rows are put in again | The hook contract says "asked once per table per fill; the first answer wins"; asking again let a later `None` undo an earlier `[]` | Ask the hook again with a new serial, as 0.8.0 did in that case | Drop the per-fill cache in `RowGenerator._ask` | technical | — |
+| 1 | A table needed again in one fill for another table's key, after the hook already answered for it | An empty list holds for the rest of the fill (the table takes no new row, S9); any other answer is asked for again with a new serial, as at 0.8.0. README says so instead of "asked once" | Asking again let a later `None` undo an earlier `[]`; replaying hook rows built from `serial` would collide on their own key and fail a chain that passed at 0.8.0 | Replay the first answer whatever it was | `RowGenerator._declined` | technical | — |
+| 2 | When a table stops counting as emptied by the walk | A fill that puts a row into it takes its oid out of `RowGenerator.emptied` | Otherwise a later revision that empties it on its own is excused by an unrelated earlier cleanup, and its line says something false | Keep the mark for the rest of the walk | the `emptied.pop` in `_fill_table` | technical | — |
+| 3 | A table created after the walk emptied the singleton its not-null key points at | It is left with a key line naming the emptying (S9), since in the product the singleton's seed is there; a chain that leaves the singleton empty itself still fails | The failure came only from the check's own cleanup; the operator set the boundary | Fail with advice to answer `[]` for it | the `missing.emptied_at` condition in `_fill_chosen` | business | — |
+| 4 | Advice in the S9 failure | Says which happened (the refused constraint, or the hook's empty list), and advises rows pointing at existing rows only when the table at the end of the chain holds some, else `[]` | The advice must be one the product can follow | One fixed sentence | `_fill_chosen` | technical | — |
 
 ## Out of scope
 

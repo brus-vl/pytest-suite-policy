@@ -473,7 +473,8 @@ Called once per run with `--suite-noise`; the noisy run refuses to start without
 start when one is not local; the report lists them, or says none were declared.
 
 `pytest_suite_migration_rows(revision, table, serial)`: the rows the migration check's stairway puts into `table`
-(`schema.table`) after `revision`. Asked once per table per fill, before the generator; the first answer wins.
+(`schema.table`) after `revision`. Asked before the generator, at the table's turn in each fill, and again with a
+new `serial` whenever another table's key needs a further row of it; an empty list holds for the rest of the fill.
 `None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
 the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
 never gives twice, to build unique values from. An empty list leaves the table as it is, unfilled, and the report

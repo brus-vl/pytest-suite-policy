@@ -20,6 +20,11 @@ ADVICE = (
 )
 
 
+NOTHING_ASKED = (
+    "it holds no rows only because of the check's own cleanup, so nothing is asked of the product"
+)
+
+
 def emptied_state(revision: str) -> str:
     """How a table reads when it held no rows and counted as holding them only because the walk's
     own cleanup had emptied it at ``revision``."""
@@ -34,9 +39,12 @@ def at(revisions: Sequence[str]) -> str:
 def refused_line(
     table: str, revisions: Sequence[str], constraint: str, state: str = AS_IT_WAS
 ) -> str:
+    """The refused sentence; what it asks of the product depends on the state: the usual advice
+    when the table held rows, nothing when it holds none only because the walk emptied it."""
+    ask = ADVICE if state == AS_IT_WAS else NOTHING_ASKED
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at(revisions)}, since the database "
-        f"refused the check's row on {constraint}; {ADVICE}"
+        f"refused the check's row on {constraint}; {ask}"
     )
 
 

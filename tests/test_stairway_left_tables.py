@@ -994,23 +994,13 @@ def test_a_table_created_after_the_walk_emptied_the_singleton_its_key_needs_is_l
     assert left_lines(again) == left_lines(result), "the same lines on every run"
 
 
-def test_a_table_left_for_the_emptied_singleton_is_not_checked_for_lost_data_and_the_line_says_so(
-    with_urls: pytest.Pytester,
-) -> None:
-    """The documented limit. ``child`` is left at 0003 and again at 0004 because the walk emptied
-    ``app_state`` at 0002, so it holds no rows; 0004's downgrade drops and recreates it, which
-    would destroy rows if it had any, and the walk cannot see that. The chain passes, and the line
-    for ``child`` names the emptying and says the table is no longer checked for lost data."""
+def _lost_data_chain() -> tuple[Rev, ...]:
+    """The documented limit: ``app_state`` is seeded at 0001 and emptied by the walk at 0002;
+    ``child`` is created at 0003 with a not-null key to it; 0004's downgrade drops and recreates
+    ``child``, which would destroy rows if it had any."""
     recreated = (
         "create table child (id integer primary key,"
         " state_id integer not null references app_state (id))"
-    )
-    widened_child = Rev(
-        "0004",
-        ("0003",),
-        upgrade=sql("alter table child add column note text"),
-        downgrade=sql("drop table child") + "\n" + sql(recreated),
-        file="0004_child_note.py",
     )
     guarded_child = Rev(
         "0003",
@@ -1019,27 +1009,81 @@ def test_a_table_left_for_the_emptied_singleton_is_not_checked_for_lost_data_and
         downgrade=refusing_rows("child") + "\n" + sql("drop table child"),
         file="0003_child.py",
     )
-    chain = (
+    widened_child = Rev(
+        "0004",
+        ("0003",),
+        upgrade=sql("alter table child add column note text"),
+        downgrade=sql("drop table child") + "\n" + sql(recreated),
+        file="0004_child_note.py",
+    )
+    return (
         singleton_rev("0001", (), CHECK),
         widening_rev("0002", ("0001",), refusing=True),
         guarded_child,
         widened_child,
     )
 
-    _, result = _passes(with_urls, chain)
+
+def test_a_table_left_for_the_emptied_singleton_is_not_checked_for_lost_data_and_the_line_says_so(
+    with_urls: pytest.Pytester,
+) -> None:
+    """The documented limit. ``child`` is left at 0003 and again at 0004 because the walk emptied
+    ``app_state`` at 0002, so it holds no rows; 0004's downgrade drops and recreates it, which
+    would destroy rows if it had any, and the walk cannot see that. The chain passes, and the line
+    for ``child`` names the emptying and says the table is no longer checked for lost data."""
+    _, result = _passes(with_urls, _lost_data_chain())
 
     assert left_lines(result) == [
         refused_line(STATE, ["0001", "0002"], "only_one"),
         refused_line(STATE, ["0002", "0003", "0004"], "only_one", state=emptied_state("0002")),
         key_line("public.child", ["0003", "0004"], STATE, target_emptied_at="0002"),
     ]
-    (line,) = [
-        line for line in left_lines(result) if line.startswith("DEVIATION: stairway: public.child")
-    ]
-    assert line.endswith(
+    by_table = {line.split(" was left ")[0]: line for line in left_lines(result)[1:]}
+    assert by_table["DEVIATION: stairway: public.app_state"].endswith(
+        "; it holds no rows only because of the check's own cleanup, so nothing is asked of "
+        "the product"
+    )
+    assert by_table["DEVIATION: stairway: public.child"].endswith(
         "as the check's own cleanup emptied it at revision 0002,"
         " so public.child is not checked for lost data from here on"
     )
+    assert left_lines(result)[0].endswith(
+        "; if it can take no more rows, answer [] for it from the hook "
+        "pytest_suite_migration_rows, otherwise give a row it accepts"
+    ), "before the cleanup the table held rows and the advice is the usual one"
+
+
+@pytest.mark.parametrize(
+    ("answer", "revision", "file"),
+    [
+        (
+            'return [{"id": 1}] if table == "public.app_state" else None',
+            "0001",
+            "0001_app_state.py",
+        ),
+        (
+            'return [{"id": 1}] if table == "public.app_state" and revision != "0001" else None',
+            "0002",
+            "0002_note.py",
+        ),
+    ],
+    ids=["a row for app_state at every revision", "the same row from 0002 on"],
+)
+def test_no_row_the_hook_gives_for_the_emptied_singleton_avoids_the_lost_coverage(
+    with_urls: pytest.Pytester, answer: str, revision: str, file: str
+) -> None:
+    """The row the hook gives collides with the seed while the table still holds it: at 0001 for a
+    hook that answers at every revision, at 0002 (before the cleanup) for one that waits. Rows the
+    hook gave that the database refuses still fail ``rows`` (S3), naming the table and its key."""
+    stairway_suite(with_urls, _lost_data_chain(), conftest=hook_conftest(answer))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", revision, file)
+    assert STATE in text
+    assert "app_state_pkey" in text
 
 
 def test_the_same_chain_fails_when_the_singleton_is_empty_for_a_reason_of_the_chain_itself(

@@ -250,3 +250,33 @@ def test_the_lost_data_clause_names_the_left_table_and_not_the_end_of_the_chain(
         " so public.other_child is not checked for lost data from here on"
     )
     assert "so public.app_state is not checked" not in line
+
+
+# --- what the refused line asks of the product depends on the state ------------------------------
+
+
+def test_a_refused_line_in_the_as_it_was_state_ends_with_the_usual_advice() -> None:
+    (line,) = left_deviations([_refused("0001")])
+
+    assert line.endswith(
+        "; if it can take no more rows, answer [] for it from the hook "
+        "pytest_suite_migration_rows, otherwise give a row it accepts"
+    )
+
+
+def test_a_refused_line_in_the_emptied_state_asks_nothing_of_the_product() -> None:
+    (line,) = left_deviations([_refused("0003", emptied_at="0002")])
+
+    assert line.endswith(
+        "; it holds no rows only because of the check's own cleanup, so nothing is asked of "
+        "the product"
+    )
+    assert "answer []" not in line
+    assert "give a row" not in line
+
+
+def test_the_two_states_of_one_table_end_differently_in_their_own_lines() -> None:
+    first, second = left_deviations([_refused("0001"), _refused("0002", emptied_at="0002")])
+
+    assert "answer [] for it" in first
+    assert "nothing is asked of the product" in second

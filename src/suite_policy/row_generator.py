@@ -14,12 +14,21 @@ does not; a time, a narrow number, a short string, a bit string, a network addre
 wrap round); ``serial`` comes from the same counter and never repeats.
 
 A row the hook gives overrides the generated values of the columns it names; the columns it leaves
-out are generated as usual. A table neither the generator nor the hook can fill is never skipped: it
-raises :class:`CannotFill` with the table and the database's error.
+out are generated as usual. An empty list from the hook leaves the table as it is.
+
+A table that holds rows when its turn comes (or that the walk's own cleanup emptied), whose
+generated row the database refuses on the table's own unique, primary-key, check or exclusion
+constraint or unique index, is left as it was and recorded in :attr:`RowGenerator.left`; so is such
+a table whose keys that may not be null need a new row in a table that takes none. Any other table
+neither the generator nor the hook can fill raises :class:`CannotFill` with the table and the
+database's error.
 
 One fill runs in one transaction under ``SET CONSTRAINTS ALL DEFERRED``, so a cycle of deferrable
-keys closes, and so does the removal of one fill's rows. An error at an insert, a delete or the
-commit rolls the whole transaction back and names the table the error's diagnostics name. The
+keys closes, and so does the removal of one fill's rows. Each table's rows go in inside a savepoint
+of their own, and the table's own deferrable unique, primary-key and exclusion constraints are
+checked before it is released, so a refusal rolls back that table alone. Any other error at an
+insert, a delete or the commit rolls the whole transaction back and names the table the error's
+diagnostics name. The
 caller opens the connection and closes it before Alembic runs again.
 """
 
@@ -78,6 +87,33 @@ class Left:
     emptied_at: str | None = None
     """The revision whose cleanup emptied the table, when it held no rows and counted as holding
     them only because the walk had emptied it; ``None`` otherwise, and always for ``hook``."""
+
+
+class _NoNewRow(Exception):
+    """A table filled for another table's key takes no new row (S9)."""
+
+    def __init__(self, table: str) -> None:
+        super().__init__(table)
+        self.table = table
+        """The table at the end of the key chain that takes no new row."""
+        self.generated = False
+        """Whether the chosen table that needed it was generating its rows."""
+
+
+@dataclass(frozen=True)
+class _Holding:
+    """Whether a table counts as holding rows when its savepoint opens, and on what basis."""
+
+    counts: bool
+    emptied_at: str | None
+    """The revision whose cleanup emptied the table, when only that makes it count."""
+
+    @classmethod
+    def read(cls, connection: Connection, table: str, emptied: Mapping[int, str]) -> _Holding:
+        if not _empty(connection, table):
+            return cls(True, None)
+        at = emptied.get(_oid(connection, table))
+        return cls(at is not None, at)
 
 
 class RowsKept(RuntimeError):
@@ -194,23 +230,57 @@ class RowGenerator:
         revision: str,
         tables: Sequence[str],
     ) -> list[Inserted]:
-        """Put rows into ``tables``, in that order; raise :class:`CannotFill`."""
+        """Put rows into ``tables``, in that order; raise :class:`CannotFill`. A table that takes
+        no more rows is left as it was and recorded in :attr:`left` once the fill completes."""
         import psycopg
 
         inserted: list[Inserted] = []
+        left: list[Left] = []
         writing = [tables[0] if tables else ""]
         try:
             with connection.transaction():
                 connection.execute("set constraints all deferred")
                 for table in tables:
                     writing[0] = table
-                    self._fill_table(connection, revision, table, (), writing, inserted)
+                    self._fill_chosen(connection, revision, table, writing, inserted, left)
         except psycopg.Error as error:
             named = _table_named(error) or writing[0]
             raise CannotFill(named, _error_text(error)) from error
+        self.left.extend(left)
         return inserted
 
-    def _ask(self, revision: str, table: str) -> list[Mapping[str, object]]:
+    def _fill_chosen(
+        self,
+        connection: Connection,
+        revision: str,
+        table: str,
+        writing: list[str],
+        inserted: list[Inserted],
+        left: list[Left],
+    ) -> None:
+        """Fill one chosen table at its own turn, or leave it as it was (S2, S6, S9)."""
+        holding = _Holding.read(connection, table, self.emptied)
+        try:
+            outcome = self._fill_table(connection, revision, table, (), writing, inserted, holding)
+        except _NoNewRow as missing:
+            if not (missing.generated and holding.counts):
+                raise CannotFill(
+                    table,
+                    f"its keys need a new row in {missing.table}, which takes no new row: the "
+                    f"check's row there was refused or the hook {HOOK} gave no rows for it; give "
+                    f"rows for {table} from the hook that point at rows {missing.table} already "
+                    "holds",
+                ) from None
+            left.append(Left(revision, table, "key", missing.table, holding.emptied_at))
+            return
+        if outcome == "hook":
+            left.append(Left(revision, table, "hook", ""))
+        elif outcome:
+            left.append(Left(revision, table, "refused", outcome, holding.emptied_at))
+
+    def _ask(self, revision: str, table: str) -> tuple[list[Mapping[str, object]], bool]:
+        """The hook's rows for ``table`` and whether they are generated (the hook answered
+        ``None``); an empty list means "leave the table"."""
         serial = next(self._counter)
         try:
             answer = self._rows_for(revision, table, serial)
@@ -221,7 +291,7 @@ class RowGenerator:
                 table, f"the hook {HOOK} raised {type(error).__name__}: {error}"
             ) from error
         if answer is None:
-            return [{}]
+            return [{}], True
         try:
             rows = list(answer)
         except TestHung:
@@ -232,15 +302,9 @@ class RowGenerator:
                 f"the hook {HOOK} gave {answer!r}, which is not a list of rows: "
                 f"{type(error).__name__}: {error}",
             ) from error
-        if not rows:
-            raise CannotFill(
-                table,
-                f"the hook {HOOK} gave an empty list of rows; give at least one row, or None to "
-                "let the check generate one",
-            )
         if not all(isinstance(row, Mapping) for row in rows):
             raise CannotFill(table, f"the hook {HOOK} gave rows that are not mappings: {rows!r}")
-        return rows
+        return rows, False
 
     def _fill_table(
         self,
@@ -250,13 +314,66 @@ class RowGenerator:
         making: tuple[str, ...],
         writing: list[str],
         inserted: list[Inserted],
-    ) -> None:
-        """Put the rows of one table in: the hook's, or one generated row, and record them in
-        ``inserted``, after any row put into a referenced table first. ``making`` holds the tables
-        waiting for this one to give them a row to point at."""
+        holding: _Holding | None = None,
+    ) -> str:
+        """Put the rows of one table in, inside a savepoint of its own: the hook's, or one
+        generated row, and record them in ``inserted``, after any row put into a referenced table
+        first. ``making`` holds the tables waiting for this one to give them a row to point at;
+        it is empty for a chosen table at its own turn.
+
+        A chosen table that takes no more rows is rolled back to its savepoint and the reason
+        returned: ``"hook"`` for an empty list, or the constraint the database refused its row on;
+        an empty string when it was filled. A table filled for another table's key that takes no
+        new row raises :class:`_NoNewRow` instead."""
+        import psycopg
+
+        rows, generated = self._ask(revision, table)
+        if not rows:
+            if making:
+                raise _NoNewRow(table)
+            return "hook"
+        if holding is None:
+            holding = _Holding.read(connection, table, self.emptied)
         shape = _shape(connection, table)
+        mark = len(inserted)
+        try:
+            with connection.transaction():
+                self._insert_rows(connection, revision, shape, rows, making, writing, inserted)
+                own = _own_deferrable_keys(connection, table)
+                if own:
+                    connection.execute(f"set constraints {', '.join(own)} immediate")
+                    connection.execute(f"set constraints {', '.join(own)} deferred")
+        except _NoNewRow as missing:
+            del inserted[mark:]
+            if not making:
+                missing.generated = generated
+            raise
+        except psycopg.Error as error:
+            del inserted[mark:]
+            refused = _refused_on(connection, table, error)
+            if not (generated and holding.counts and refused):
+                raise
+            if making:
+                raise _NoNewRow(table) from None
+            return refused
+        except BaseException:
+            del inserted[mark:]
+            raise
+        return ""
+
+    def _insert_rows(
+        self,
+        connection: Connection,
+        revision: str,
+        shape: _Table,
+        rows: Sequence[Mapping[str, object]],
+        making: tuple[str, ...],
+        writing: list[str],
+        inserted: list[Inserted],
+    ) -> None:
+        table = shape.name
         recorded: list[tuple[int, str, tuple[str, ...]]] = []
-        for given in self._ask(revision, table):
+        for given in rows:
             unknown = sorted(set(given) - {column.name for column in shape.columns})
             if unknown:
                 raise CannotFill(
@@ -404,6 +521,28 @@ def empty_tables(connection: Connection, tables: Sequence[str]) -> list[str]:
     return emptied
 
 
+def emptied_oids(connection: Connection, tables: Sequence[str]) -> list[int]:
+    """The oids of every relation emptying ``tables`` with ``TRUNCATE … CASCADE`` emptied: each of
+    them, every table under them (partitions at every level and inheriting children), and the
+    partition root of each partition among them."""
+    if not tables:
+        return []
+    rows = connection.execute(_EMPTIED, ([_quoted(table) for table in tables],)).fetchall()
+    return [int(str(row[0])) for row in rows]
+
+
+_EMPTIED = """
+    with recursive under(oid) as (
+        select unnest(%s::regclass[])::oid
+        union
+        select i.inhrelid from pg_inherits i join under u on i.inhparent = u.oid
+    )
+    select oid::bigint from under
+    union
+    select pg_partition_root(oid)::bigint from under where pg_partition_root(oid) is not null
+"""
+
+
 # --- reading the catalogue ------------------------------------------------------------------------
 
 _ROOTS = """
@@ -433,6 +572,7 @@ _KEYS = """
     join pg_class r on r.oid = k.confrelid
     join pg_namespace rn on rn.oid = r.relnamespace
     where k.contype = 'f' and k.conparentid = 0 and k.conrelid = %s::regclass
+    order by k.conname
 """
 
 _ROW_KEY = """
@@ -608,7 +748,59 @@ def _referenced_row(
 def _own_deferrable_keys(connection: Connection, table: str) -> list[str]:
     """The schema-qualified, quoted names of the deferrable unique, primary-key and exclusion
     constraints of ``table`` and of all its partitions, at every level."""
-    raise NotImplementedError
+    rows = connection.execute(_OWN_DEFERRABLE_KEYS, (_quoted(table), _quoted(table))).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+_TREE = """
+    select relid from pg_partition_tree(%s::regclass)
+    union select %s::regclass
+"""
+
+_OWN_DEFERRABLE_KEYS = f"""
+    select distinct '"' || replace(n.nspname, '"', '""') || '"."'
+        || replace(k.conname, '"', '""') || '"'
+    from pg_constraint k
+    join pg_class c on c.oid = k.conrelid
+    join pg_namespace n on n.oid = c.relnamespace
+    where k.condeferrable and k.contype in ('u', 'p', 'x') and k.conrelid in ({_TREE})
+    order by 1
+"""
+
+_OWN_REFUSAL = f"""
+    select exists (
+        select 1 from pg_constraint k
+        where k.conname = %s and k.contype in ('u', 'p', 'c', 'x') and k.conrelid in ({_TREE})
+            and (%s::regclass is null or k.conrelid = %s::regclass)
+    ) or exists (
+        select 1 from pg_index x join pg_class i on i.oid = x.indexrelid
+        where x.indisunique and i.relname = %s and x.indrelid in ({_TREE})
+            and (%s::regclass is null or x.indrelid = %s::regclass)
+    )
+"""
+
+_REFUSALS = ("23505", "23514", "23P01")
+
+
+def _refused_on(connection: Connection, table: str, error: psycopg.Error) -> str:
+    """The name of the constraint or unique index of ``table`` (or of one of its partitions) the
+    database refused a row on, as the error reports it; empty for any other error."""
+    constraint = error.diag.constraint_name
+    if error.sqlstate not in _REFUSALS or not constraint:
+        return ""
+    relation = _table_named(error)
+    where = _quoted(relation) if relation else None
+    tree = (_quoted(table), _quoted(table))
+    found = connection.execute(
+        _OWN_REFUSAL, (constraint, *tree, where, where, constraint, *tree, where, where)
+    ).fetchone()
+    return constraint if found and found[0] else ""
+
+
+def _oid(connection: Connection, table: str) -> int:
+    found = connection.execute("select %s::regclass::oid::bigint", (_quoted(table),)).fetchone()
+    assert found is not None
+    return int(str(found[0]))
 
 
 def _relation_names(connection: Connection, oids: set[int]) -> dict[int, str]:

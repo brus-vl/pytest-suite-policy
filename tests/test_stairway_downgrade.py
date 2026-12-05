@@ -27,6 +27,7 @@ from alembic_projects import (
     run_stairway,
     sql,
     stairway_suite,
+    summary_lines_of,
     table_rev,
 )
 from postgres_server import databases
@@ -1492,7 +1493,7 @@ def test_the_failure_of_a_downgrade_that_always_refuses_says_why_the_rows_were_l
     assert_failed_at(text, "downgrade", "0001", "0001_logging.py")
     assert "this cannot be undone" in text
     assert re.search(r"(?i)left in place", text), "the fill's rows were not removed"
-    assert re.search(r"(?i)\bpoints? at\b", text), "because a row the check did not put in does"
+    assert "history_post_id_fkey" in text, "and the key the database reported says why"
     assert re.search(r"(?i)empt\w*[^\n]*public\.posts", text), "and the tables emptied"
     assert "public.history" in text
 
@@ -1540,6 +1541,150 @@ def test_a_later_failure_names_the_history_table_the_walk_emptied_with_the_posts
     assert "adds_note" in text, "the revision at which the walk emptied tables"
     assert "public.posts" in text
     assert "public.history" in text
+
+
+# --- 21: a back pointer a trigger keeps from one fill row to another ------------------------------
+
+BACK_POINTER = "\n".join(
+    [
+        sql("create table docs (id integer primary key, current_rev_id integer)"),
+        sql(
+            "create table revs (id integer primary key,"
+            " doc_id integer not null references docs (id))"
+        ),
+        sql(
+            "alter table docs add constraint docs_current_rev_fkey"
+            " foreign key (current_rev_id) references revs (id)"
+        ),
+        sql(
+            "create function point_back() returns trigger language plpgsql as $$ begin"
+            " update docs set current_rev_id = new.id where id = new.doc_id; return null; end $$"
+        ),
+        sql(
+            "create trigger point_back after insert on revs"
+            " for each row execute function point_back()"
+        ),
+    ]
+)
+UNDO_BACK_POINTER = "\n".join(
+    [
+        sql("drop trigger point_back on revs"),
+        sql("drop function point_back()"),
+        sql("drop table docs, revs"),
+    ]
+)
+
+
+def _back_pointer(downgrade: str) -> Rev:
+    return Rev(
+        "0001",
+        upgrade=BACK_POINTER,
+        downgrade=downgrade + UNDO_BACK_POINTER,
+        file="0001_back_pointer.py",
+    )
+
+
+def test_a_back_pointer_a_trigger_keeps_through_a_plain_key_does_not_fail_the_cleanup(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Removing the rows one by one fails on either key; the walk empties the tables instead."""
+    stairway_suite(with_urls, (_back_pointer(_guarded("docs", "revs")),))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+def test_the_failure_after_a_back_pointer_names_the_key_and_claims_no_other_cause(
+    with_urls: pytest.Pytester,
+) -> None:
+    chain = _back_pointer("raise RuntimeError('this cannot be undone')\n")
+    stairway_suite(with_urls, (chain,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "0001", "0001_back_pointer.py")
+    assert "this cannot be undone" in text
+    assert re.search(r"(?i)left in place", text), "the fill's rows were not removed"
+    assert re.search(r"docs_current_rev_fkey|revs_doc_id_fkey", text), "the key that blocked them"
+    assert not re.search(r"(?i)did not put in|\bpoints? at\b", text), "no cause that was not seen"
+
+
+# --- 21: the second stage fails after the first was skipped ---------------------------------------
+
+APPEND_ONLY_JOURNAL = (
+    Rev(
+        "0001",
+        upgrade="\n".join(
+            [
+                sql("create table posts (id integer primary key)"),
+                sql(
+                    "create table journal (id serial primary key,"
+                    " post_id integer not null references posts (id))"
+                ),
+                sql(
+                    "create function write_journal() returns trigger language plpgsql as $$ begin"
+                    " insert into journal (post_id) values (new.id); return null; end $$"
+                ),
+                sql(
+                    "create trigger write_journal after insert on posts"
+                    " for each row execute function write_journal()"
+                ),
+                sql(
+                    "create function keep_journal() returns trigger language plpgsql as $$ begin"
+                    " raise exception 'the journal is append-only'; end $$"
+                ),
+                sql(
+                    "create trigger journal_no_delete before delete on journal"
+                    " for each row execute function keep_journal()"
+                ),
+                sql(
+                    "create trigger journal_no_truncate before truncate on journal"
+                    " for each statement execute function keep_journal()"
+                ),
+            ]
+        ),
+        downgrade="\n".join(
+            [
+                sql("drop table journal"),
+                sql("drop table posts"),
+                sql("drop function write_journal()"),
+                sql("drop function keep_journal()"),
+            ]
+        ),
+        header=KEPT,
+        file="0001_journal.py",
+    ),
+    Rev(
+        "adds_note",
+        ("0001",),
+        upgrade=sql("alter table posts add column note text"),
+        downgrade=_guarded("posts") + sql("alter table posts drop column note"),
+        file="0002_note.py",
+    ),
+)
+
+
+def test_emptying_that_fails_after_the_first_stage_was_skipped_says_what_happened_and_why(
+    with_urls: pytest.Pytester,
+) -> None:
+    stairway_suite(with_urls, APPEND_ONLY_JOURNAL)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "adds_note", "0002_note.py")
+    assert re.search(r"(?i)left in place", text), "the fill's rows were not removed"
+    assert "journal_post_id_fkey" in text, "and why"
+    assert "the journal is append-only" in text, "emptying failed with the journal's error"
+    (line,) = summary_lines_of(result)
+    assert refusals_counted(line, 1), line
+    assert not re.search(r"(?i)\b(?:again|twice|third|three)\b", text), "one attempt was made"
 
 
 # --- 22: a downgrade that changes something and then raises ---------------------------------------

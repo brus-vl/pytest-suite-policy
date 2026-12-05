@@ -69,13 +69,15 @@ class Left:
     table: str
     """``schema.table``."""
     cause: str
-    """``"refused"``: the database refused the check's row; ``"emptied"``: the same, on a table
-    the walk's own cleanup emptied; ``"key"``: a not-null key, directly or along a chain of
-    such keys, needs a new row in a table that does not take one; ``"hook"``: the hook answered
-    an empty list."""
+    """``"refused"``: the database refused the check's row; ``"key"``: a not-null key, directly
+    or along a chain of such keys, needs a new row in a table that does not take one;
+    ``"hook"``: the hook answered an empty list."""
     detail: str
-    """The constraint the database reported (``refused``, ``emptied``), the table at the end of the
-    key chain that takes no new row (``key``), or empty (``hook``)."""
+    """The constraint or unique index the database reported (``refused``), the table at the end
+    of the key chain that takes no new row (``key``), or empty (``hook``)."""
+    emptied_at: str | None = None
+    """The revision whose cleanup emptied the table, when it held no rows and counted as holding
+    them only because the walk had emptied it; ``None`` otherwise, and always for ``hook``."""
 
 
 class RowsKept(RuntimeError):

@@ -595,17 +595,20 @@ def test_a_cycle_of_deferrable_foreign_keys_between_tables_with_deferrable_keys_
     connection: Connection,
 ) -> None:
     pending = {
-        "public.a": [{"id": 1, "b_id": 1}],
-        "public.b": [{"id": 1, "a_id": 1}],
+        "public.a": [{"id": 1, "uid": 1, "b_uid": 1}],
+        "public.b": [{"id": 1, "uid": 1, "a_uid": 1}],
     }
+    # PostgreSQL refuses a foreign key that references a deferrable unique or primary key, so
+    # each table keeps a deferrable primary key of its own and offers an immediate unique
+    # column for the other table to point at.
     _run(
         connection,
         "create table a (id integer primary key deferrable initially deferred,"
-        " b_id integer not null)",
+        " uid integer not null unique, b_uid integer not null)",
         "create table b (id integer primary key deferrable initially deferred,"
-        " a_id integer not null)",
-        "alter table a add foreign key (b_id) references b (id) deferrable initially deferred",
-        "alter table b add foreign key (a_id) references a (id) deferrable initially deferred",
+        " uid integer not null unique, a_uid integer not null)",
+        "alter table a add foreign key (b_uid) references b (uid) deferrable initially deferred",
+        "alter table b add foreign key (a_uid) references a (uid) deferrable initially deferred",
     )
     generator = _generator(_answering(pending))
 
@@ -618,12 +621,10 @@ def test_a_cycle_of_deferrable_foreign_keys_between_tables_with_deferrable_keys_
 
 KITCHEN = (
     "create table kitchen (id integer primary key deferrable initially deferred,"
-    " a integer, b integer, c integer, parent integer,"
+    " a integer, b integer, c integer,"
     " constraint k_a unique (a) deferrable initially immediate,"
     " constraint k_b unique (b),"
     " constraint k_c exclude using btree (c with =) deferrable,"
-    " constraint k_parent foreign key (parent) references kitchen (id)"
-    " deferrable initially deferred,"
     " constraint k_check check (a > 0))"
 )
 

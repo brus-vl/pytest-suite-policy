@@ -301,7 +301,8 @@ For each revision, with `P` the schema before it:
    their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
    so a unique column of such a type gets its values from the hook. A
    table that cannot be filled fails here, naming it with the database's error; a cycle of keys that may not be
-   null names the tables of the cycle.
+   null names the tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
+   elsewhere — fails here too, since the check could not find the row again.
 3. **`downgrade`** — the revision alone is undone (a merge un-merges into its parents; what it names in
    `depends_on` stays applied). The schema after it must be `P` — schemas, extensions and their versions, tables
    and partitioning, columns with type, nullability, default, identity and generation, constraints, indexes, types,
@@ -314,8 +315,9 @@ For each revision, with `P` the schema before it:
    partition with it, and a partition detached and kept, or attached back, lost nothing. A stored generated column
    holds nothing the check put in. A table or column dropped and created again counts as dropped; one renamed does
    not. A downgrade that raises,
-   having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill and
-   tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
+   having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill —
+   found by the table's primary key, so the product's own triggers may have rewritten them; rows they already
+   removed are counted as gone — and tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
    One that raises after changing something, or still raises on emptied tables, fails. A revision with no
    module-level `downgrade` function fails here before any attempt.
 4. **`re-upgrade`** — the revision is upgraded to again, and the schema must equal the first upgrade's: a default
@@ -468,7 +470,8 @@ start when one is not local; the report lists them, or says none were declared.
 `None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
 the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
 never gives twice, to build unique values from. An empty list, rows that are not mappings, a column the table does
-not have, an exception the hook raises, or rows the database refuses fail step `rows`, naming the table.
+not have, an answer that is not a list of rows, an exception the hook raises, or rows the database refuses fail
+step `rows`, naming the table.
 
 `pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
 singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.
@@ -509,6 +512,13 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   or rewrites rows without dropping a table or column, and a data-only revision whose downgrade does not undo its
   data, are not held. Data an upgrade moved into a table or column it created counts as the revision's own: a
   downgrade that drops such moved data without copying it back is seen only through the check's own row in it.
+- After a refused downgrade the check finds its rows by the table's primary key, or its replica identity index. A
+  table with neither is found by the rows' physical address: when the product's own trigger rewrites or deletes
+  such a row (a counter cache, say), the check cannot tell which, fails `downgrade` and asks for a primary key.
+- A table whose triggers forbid deleting or truncating its rows (an append-only journal) cannot be cleaned after a
+  refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
+  the rights of the table's owner, which the check does not take.
+- A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in

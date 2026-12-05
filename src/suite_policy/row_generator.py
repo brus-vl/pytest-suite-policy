@@ -69,8 +69,8 @@ class Left:
     table: str
     """``schema.table``."""
     cause: str
-    """``"refused"``: the database refused the check's row; ``"key"``: a not-null key needs a new row
-    its referenced table does not take; ``"hook"``: the hook answered an empty list."""
+    """``"refused"``: the database refused the check's row; ``"key"``: a not-null key needs a new
+    row its referenced table does not take; ``"hook"``: the hook answered an empty list."""
     detail: str
     """The constraint the database reported (``refused``), the referenced table (``key``), or
     empty (``hook``)."""

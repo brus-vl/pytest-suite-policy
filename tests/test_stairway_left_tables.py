@@ -798,7 +798,7 @@ def test_a_table_the_hook_gives_no_rows_for_is_left_empty_and_named_in_one_line(
         with_urls, (widgets, probe_rev("0002", ("0001",), "widgets")), conftest=hook
     )
 
-    assert left_lines(result) == [hook_line("public.widgets", ["0001"])]
+    assert left_lines(result) == [hook_line("public.widgets", ["0001", "0002"])]
     assert project.rows("widgets", "0002") == [[], []], "nothing was put in"
 
 

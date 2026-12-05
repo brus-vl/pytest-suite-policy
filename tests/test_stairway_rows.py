@@ -589,7 +589,7 @@ def test_an_empty_list_from_the_hook_leaves_the_table_as_it_was_and_the_report_n
     result = run_stairway(with_urls)
 
     result.assert_outcomes(passed=1)
-    assert left_lines(result) == [hook_line("public.widgets", ["0001"])]
+    assert left_lines(result) == [hook_line("public.widgets", ["0001", "0002"])]
     assert project.rows("widgets", "0002") == [[], []], "no row was put in"
 
 

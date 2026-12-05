@@ -18,6 +18,7 @@ from suite_policy.database import DatabaseUrl
 from suite_policy.row_generator import (
     CannotFill,
     Inserted,
+    Left,
     RowGenerator,
     RowsFor,
     RowsMoved,
@@ -488,14 +489,18 @@ def test_a_hook_that_answers_none_leaves_the_table_to_the_generator(
     assert _count(scratch, "roots") == 1
 
 
-def test_a_hook_that_answers_with_no_rows_fails_the_fill_and_leaves_the_table_empty(
+def test_a_hook_that_answers_with_no_rows_leaves_the_table_empty_and_the_fill_goes_on(
     scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
 ) -> None:
+    """An empty list says "put no row here": nothing is inserted or recorded, the fill does not
+    fail, and the table is named in ``RowGenerator.left``. Before 0.8.1 it raised."""
     _run(connection, "create table roots (id integer primary key)")
+    generator = _generator(lambda revision, table, serial: [])
 
-    with pytest.raises(RuntimeError, match="roots"):
-        _generator(lambda revision, table, serial: []).fill(connection, "0001", ["public.roots"])
+    inserted = generator.fill(connection, "0001", ["public.roots"])
 
+    assert inserted == []
+    assert generator.left == [Left("0001", "public.roots", "hook", "", None)]
     assert _count(scratch, "roots") == 0
 
 

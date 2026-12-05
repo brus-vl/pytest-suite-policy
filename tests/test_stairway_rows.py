@@ -2,8 +2,10 @@
 
 After each upgrade every table the revision created or changed, and every empty table, gets one row
 (24). A table the generator cannot fill fails step ``rows`` with the table and the database's error
-(25), unless the product's hook ``pytest_suite_migration_rows`` gives the rows (26); a hook that
-gives none, or rows the database refuses, fails the same step (27).
+(25), unless the product's hook ``pytest_suite_migration_rows`` gives the rows (26); rows the hook
+gives that the database refuses fail the same step (27). Since 0.8.1 a table that holds rows and
+refuses the generated row on its own key or check is left as it is, and so is a table the hook
+answers with an empty list (``test_stairway_left_tables``); a table that holds none still fails.
 
 What was put in is read back by probe revisions (``alembic_projects.probe_rev``), which record what
 their tables hold when they are upgraded, and by counts the downgrades take.
@@ -32,6 +34,7 @@ from alembic_projects import (
     stairway_suite,
     table_rev,
 )
+from left_report import hook_line, left_lines, refused_line
 
 pytestmark = pytest.mark.integration
 
@@ -145,20 +148,20 @@ def test_a_table_of_every_kind_of_column_is_filled_without_a_hook_and_never_repe
     assert [row["doubled"] for row in rows] == [row["n"] * 2 for row in rows]
 
 
-def test_a_unique_column_of_a_type_without_room_for_it_fails_when_the_table_is_filled_again(
+def test_a_unique_column_of_a_type_without_room_for_it_leaves_the_table_when_it_is_filled_again(
     with_urls: pytest.Pytester,
 ) -> None:
-    """Booleans take the first value of their domain and are not unique."""
+    """Booleans take the first value of their domain and are not unique: the row the fill of 0001's
+    refill left holds ``false``, so at 0002 the table holds rows and the generated one is refused
+    on its own key. It is left as it was and named; before 0.8.1 this failed step ``rows``."""
     flags = table_rev("0001", (), "flags", "id integer primary key, flag boolean unique")
     color = column_rev("0002", ("0001",), "flags", "color", "text")
     stairway_suite(with_urls, (flags, color))
 
     result = run_stairway(with_urls)
 
-    result.assert_outcomes(failed=1)
-    text = failures(result)
-    assert_failed_at(text, "rows", "0002", "0002_color.py")
-    assert "public.flags" in text
+    result.assert_outcomes(passed=1)
+    assert left_lines(result) == [refused_line("public.flags", ["0002"], "flags_flag_key")]
 
 
 ORDER_OF_KEYS = _created(
@@ -572,21 +575,22 @@ def test_a_none_answer_lets_the_generator_fill_the_table(
 WIDGETS = table_rev("0001", (), "widgets", "id integer primary key, name text not null")
 
 
-def test_an_empty_list_from_the_hook_fails_the_rows_step_naming_the_table(
+def test_an_empty_list_from_the_hook_leaves_the_table_as_it_was_and_the_report_names_it(
     with_urls: pytest.Pytester,
 ) -> None:
-    stairway_suite(
+    """An empty list is the product's way to say "put no row here"; before 0.8.1 it failed step
+    ``rows``."""
+    project = stairway_suite(
         with_urls,
-        (WIDGETS,),
+        (WIDGETS, probe_rev("0002", ("0001",), "widgets")),
         conftest=hook_conftest('return [] if table == "public.widgets" else None'),
     )
 
     result = run_stairway(with_urls)
 
-    result.assert_outcomes(failed=1)
-    text = failures(result)
-    assert_failed_at(text, "rows", "0001", "0001_widgets.py")
-    assert "public.widgets" in text
+    result.assert_outcomes(passed=1)
+    assert left_lines(result) == [hook_line("public.widgets", ["0001"])]
+    assert project.rows("widgets", "0002") == [[], []], "no row was put in"
 
 
 @pytest.mark.parametrize(

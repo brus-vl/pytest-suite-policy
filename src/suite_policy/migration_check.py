@@ -492,9 +492,10 @@ class _Walk:
 
         tables = ", ".join(entry.table for entry in inserted) or "no table"
         problem = ""
+        gone = 0
         try:
             with self._connect() as connection:
-                delete_inserted(connection, inserted)
+                gone = delete_inserted(connection, inserted)
         except RowsMoved as error:
             problem = f"{error}; the next attempt would be judged on rows that are not there"
         except psycopg.Error as error:
@@ -509,7 +510,17 @@ class _Walk:
         count = sum(len(entry.rows) for entry in inserted)
         if not count:
             return "with nothing to remove, since the check's last fill put in no rows"
-        return f"with the {count} rows of the check's last fill removed from {tables}"
+        if not gone:
+            return f"with the {count} rows of the check's last fill removed from {tables}"
+        if gone == count:
+            return (
+                f"with nothing to remove, since the {count} rows of the check's last fill in "
+                f"{tables} were already gone (the product's own trigger or key removed them)"
+            )
+        return (
+            f"with the {count - gone} rows of the check's last fill still there removed from "
+            f"{tables}, and {gone} already gone (the product's own trigger or key removed them)"
+        )
 
     def _empty(self, revision: Revision, previous: Snapshot, renewed: Sequence[str]) -> str:
         """Empty the tables the revision created — by name or anew under an old one (``renewed``)

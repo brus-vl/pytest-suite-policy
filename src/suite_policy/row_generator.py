@@ -58,22 +58,29 @@ class CannotFill(RuntimeError):
 
 
 class RowsMoved(RuntimeError):
-    """Rows one fill put in were no longer where the fill left them."""
+    """A row one fill put into a table without a key was no longer where the fill left it."""
 
 
 @dataclass(frozen=True)
 class Inserted:
-    """The rows one fill put into one table, each by the relation holding it and its physical
-    address (``ctid``): a row put in through a partitioned parent lives in a partition.
+    """The rows one fill put into one table.
 
-    Valid only until anything else writes to the table: the walk uses it for the downgrade attempt
-    right after the fill, when nothing has run in between but a downgrade proven to have changed
-    nothing.
+    Each row is found again by the table's primary key, or its replica identity index, as the
+    insert returned it, so the product's own triggers may rewrite it in between. A table with
+    neither finds its rows by the relation holding each one and its physical address (``ctid``) —
+    a row put in through a partitioned parent lives in a partition — which holds only until
+    anything writes to the row.
     """
 
     table: str
     rows: tuple[tuple[str, str], ...]
     """``(relation, ctid)`` pairs, ``relation`` as ``schema.table``."""
+    key: tuple[tuple[str, str], ...] = ()
+    """The key's columns as ``(name, type)``; empty for a table without a key."""
+    key_values: tuple[tuple[str, ...], ...] = ()
+    """Each row's key values as text, in the order of ``rows``."""
+    partitioned: bool = False
+    """The table is partitioned, so a key finds its rows in whichever partition holds them."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +120,9 @@ class _Table:
     name: str
     columns: tuple[_Column, ...]
     keys: tuple[_ForeignKey, ...]
+    key: tuple[tuple[str, str], ...]
+    """The primary key's (or replica identity index's) columns as ``(name, type)``; may be empty."""
+    partitioned: bool
 
     def column(self, name: str) -> _Column | None:
         return next((column for column in self.columns if column.name == name), None)
@@ -183,7 +193,16 @@ class RowGenerator:
             ) from error
         if answer is None:
             return [{}]
-        rows = list(answer)
+        try:
+            rows = list(answer)
+        except TestHung:
+            raise
+        except Exception as error:
+            raise CannotFill(
+                table,
+                f"the hook {HOOK} gave {answer!r}, which is not a list of rows: "
+                f"{type(error).__name__}: {error}",
+            ) from error
         if not rows:
             raise CannotFill(
                 table,
@@ -207,7 +226,7 @@ class RowGenerator:
         ``inserted``, after any row put into a referenced table first. ``making`` holds the tables
         waiting for this one to give them a row to point at."""
         shape = _shape(connection, table)
-        recorded: list[tuple[int, str]] = []
+        recorded: list[tuple[int, str, tuple[str, ...]]] = []
         for given in self._ask(revision, table):
             unknown = sorted(set(given) - {column.name for column in shape.columns})
             if unknown:
@@ -231,9 +250,15 @@ class RowGenerator:
                 values[column.name] = self._value(column)
             writing[0] = table
             recorded.append(_insert(connection, shape, values))
-        names = _relation_names(connection, {oid for oid, _ in recorded})
+        names = _relation_names(connection, {oid for oid, _, _ in recorded})
         inserted.append(
-            Inserted(table=table, rows=tuple((names[oid], ctid) for oid, ctid in recorded))
+            Inserted(
+                table=table,
+                rows=tuple((names[oid], ctid) for oid, ctid, _ in recorded),
+                key=shape.key,
+                key_values=tuple(values for _, _, values in recorded) if shape.key else (),
+                partitioned=shape.partitioned,
+            )
         )
 
     def _key_values(
@@ -284,12 +309,31 @@ class RowGenerator:
         return _generated(column.kind, next(self._counter))
 
 
-def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> None:
-    """Remove exactly the rows one fill put in, in one transaction with constraints deferred;
-    raise ``RowsMoved`` when a table had fewer of them than the fill recorded."""
+def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> int:
+    """Remove exactly the rows one fill put in, in one transaction with constraints deferred, and
+    return how many of them were already gone.
+
+    A row is found by its key. A keyed row no longer found was removed by the product's own trigger
+    or key and is counted as gone. A row of a table without a key is found by its ``ctid``; when it
+    is no longer there, a row the product deleted cannot be told from one it rewrote, so
+    ``RowsMoved`` is raised rather than removing anything on a guess.
+    """
+    gone = 0
     with connection.transaction():
         connection.execute("set constraints all deferred")
         for entry in reversed(inserted):
+            if entry.key:
+                scope = "" if entry.partitioned else "only "
+                matched = " and ".join(
+                    f"{_identifier(name)} = cast(%s as {sql_type})" for name, sql_type in entry.key
+                )
+                for values in reversed(entry.key_values):
+                    deleted = connection.execute(
+                        f"delete from {scope}{_quoted(entry.table)} where {matched}", values
+                    ).rowcount
+                    if deleted == 0:
+                        gone += 1
+                continue
             for relation, ctid in reversed(entry.rows):
                 deleted = connection.execute(
                     f"delete from {_quoted(relation)} where ctid = %s::tid", (ctid,)
@@ -297,8 +341,11 @@ def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> Non
                 if deleted != 1:
                     raise RowsMoved(
                         f"{entry.table}: a row the fill put in is no longer where it was "
-                        f"({relation} at {ctid}), so it cannot be removed"
+                        f"({relation} at {ctid}); the table has no primary key, so the check "
+                        "cannot tell a row the product deleted from one it rewrote, and removes "
+                        "no row on a guess. Give the table a primary key"
                     )
+    return gone
 
 
 def empty_tables(connection: Connection, tables: Sequence[str]) -> list[str]:
@@ -348,6 +395,17 @@ _KEYS = """
     join pg_class r on r.oid = k.confrelid
     join pg_namespace rn on rn.oid = r.relnamespace
     where k.contype = 'f' and k.conparentid = 0 and k.conrelid = %s::regclass
+"""
+
+_ROW_KEY = """
+    select a.attname, format_type(a.atttypid, a.atttypmod)
+    from (select x.indrelid, x.indkey, x.indnkeyatts from pg_index x
+        where x.indrelid = %s::regclass and (x.indisprimary or x.indisreplident)
+        order by x.indisprimary desc limit 1) as i
+    cross join lateral unnest(i.indkey::smallint[]) with ordinality as key_(number, place)
+    join pg_attribute a on a.attrelid = i.indrelid and a.attnum = key_.number
+    where key_.place <= i.indnkeyatts
+    order by key_.place
 """
 
 _POINTING = """
@@ -466,7 +524,20 @@ def _shape(connection: Connection, table: str) -> _Table:
         )
         for row in connection.execute(_KEYS, (_quoted(table),)).fetchall()
     )
-    return _Table(name=table, columns=columns, keys=keys)
+    key = tuple(
+        (str(name), str(sql_type))
+        for name, sql_type in connection.execute(_ROW_KEY, (_quoted(table),)).fetchall()
+    )
+    partitioned = connection.execute(
+        "select relkind = 'p' from pg_class where oid = %s::regclass", (_quoted(table),)
+    ).fetchone()
+    return _Table(
+        name=table,
+        columns=columns,
+        keys=keys,
+        key=key,
+        partitioned=bool(partitioned and partitioned[0]),
+    )
 
 
 def _pointing_at(connection: Connection) -> dict[str, set[str]]:
@@ -507,7 +578,9 @@ def _relation_names(connection: Connection, oids: set[int]) -> dict[int, str]:
     return {int(str(oid)): str(name) for oid, name in rows}
 
 
-def _insert(connection: Connection, shape: _Table, values: Mapping[str, object]) -> tuple[int, str]:
+def _insert(
+    connection: Connection, shape: _Table, values: Mapping[str, object]
+) -> tuple[int, str, tuple[str, ...]]:
     from psycopg.types.json import Jsonb
 
     names = [name for name in values if shape.column(name) is not None]
@@ -529,11 +602,17 @@ def _insert(connection: Connection, shape: _Table, values: Mapping[str, object])
     else:
         statement = f"insert into {_quoted(shape.name)} default values"
         parameters = []
+    returned = "".join(f", {_identifier(name)}::text" for name, _ in shape.key)
     found = connection.execute(
-        statement + " returning tableoid::bigint, ctid::text", parameters
+        f"{statement} returning tableoid::bigint, ctid::text{returned}", parameters
     ).fetchone()
-    assert found is not None
-    return int(str(found[0])), str(found[1])
+    if found is None:
+        raise CannotFill(
+            shape.name,
+            "the insert returned no row: a trigger or rule on the table kept the row out or put "
+            "it elsewhere, so the check could not find it again to remove it",
+        )
+    return int(str(found[0])), str(found[1]), tuple(str(value) for value in found[2:])
 
 
 # --- values ---------------------------------------------------------------------------------------

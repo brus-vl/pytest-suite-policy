@@ -520,9 +520,14 @@ class _Walk:
         except RowsKept as error:
             problem = f"{error}; the next attempt would be judged on rows the check put in"
         except psycopg.errors.ForeignKeyViolation as error:
-            constraint, table = error.diag.constraint_name, error.diag.table_name
+            diagnostics = error.diag
+            constraint, table = diagnostics.constraint_name, diagnostics.table_name
+            if table and diagnostics.schema_name:
+                table = f"{diagnostics.schema_name}.{table}"
             if constraint and table:
                 return _KeyBlock(f"the foreign key {constraint} of {table}")
+            if constraint:
+                return _KeyBlock(f"the foreign key {constraint}")
             return _KeyBlock("a foreign key")
         except psycopg.Error as error:
             problem = f"{error}".strip()
@@ -732,8 +737,8 @@ def _raised(tried: Sequence[str]) -> str:
 
 def _renewed(existed: Holdings, upgraded: Holdings) -> list[str]:
     """The tables whose identity the upgrade gave them anew, whatever their names: the revision
-    created them, so they are filled with the check's rows, and emptied on a second refusal, as
-    tables it created by name are."""
+    created them, so they are filled with the check's rows, and emptied in the second cleanup stage,
+    as tables it created by name are."""
     earlier = set(existed.identity.values())
     return [table for table in upgraded.own if upgraded.identity[table] not in earlier]
 

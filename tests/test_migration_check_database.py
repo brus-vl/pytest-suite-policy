@@ -28,6 +28,7 @@ from alembic_projects import (
     RECORD_OWN_DATABASE,
     RECORD_THE_STATE,
     VARIANTS,
+    WITHOUT_STAIRWAY,
     Rev,
     check_deviations,
     env_source,
@@ -97,7 +98,7 @@ def test_without_a_test_database_models_match_skips_naming_the_variable_and_ci_f
 
     result = without_database.runpytest_subprocess("--suite-ci")
 
-    result.assert_outcomes(passed=2, skipped=1)
+    result.assert_outcomes(passed=2, skipped=2)
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     lines = report_lines(result)
     assert any(
@@ -113,7 +114,7 @@ def test_a_kind_the_product_does_not_require_makes_the_skip_a_deviation(
 
     result = without_database.runpytest_subprocess("--suite-ci")
 
-    result.assert_outcomes(passed=2, skipped=1)
+    result.assert_outcomes(passed=2, skipped=2)
     assert result.ret == pytest.ExitCode.OK, "a skip of a kind that is not required does not fail"
     lines = [
         line
@@ -142,7 +143,7 @@ def test_models_match_works_in_a_fresh_database_next_to_the_own_one_and_drops_it
 ) -> None:
     project = make_suite(with_urls, LINEAR, conftest=RECORD_OWN_DATABASE)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK
@@ -161,7 +162,7 @@ def test_models_match_works_in_a_fresh_database_next_to_the_own_one_and_drops_it
 def test_a_failed_comparison_still_drops_the_database(with_urls: pytest.Pytester) -> None:
     project = make_suite(with_urls, LINEAR, models=MODELS_WITH_COLOR.replace("color", "shade"))
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     (name,) = {entry.database for entry in project.upgrades()}
@@ -173,7 +174,7 @@ def test_a_failed_upgrade_still_drops_the_database(with_urls: pytest.Pytester) -
     explodes = Rev("exploding", ("0001",), upgrade="op.execute('select 1/0')", file="0002_x.py")
     project = make_suite(with_urls, (CREATE_WIDGETS, explodes))
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     (name,) = {entry.database for entry in project.upgrades()}
@@ -197,7 +198,7 @@ def test_an_interrupted_test_drops_the_database_and_ends_the_runner(
         conftest=LOWER_THE_HANG_FLOOR.format(floor=5.0, backstop=20.0),
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     assert "hard limit" in failures(result)
@@ -215,7 +216,7 @@ def test_a_skipped_test_creates_no_database_and_leaves_none(
 
     result = without_database.runpytest_subprocess()
 
-    result.assert_outcomes(passed=2, skipped=1)
+    result.assert_outcomes(passed=2, skipped=2)
     assert not [name for name in databases() - before if name.endswith("_mig2")]
 
 
@@ -260,7 +261,7 @@ def test_the_check_runs_for_a_product_with_no_migration_command(
 ) -> None:
     make_suite(with_urls, LINEAR, {"suite_migrate": "none"})
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert any("suite_migrate = none" in line for line in report_lines(result))
@@ -275,7 +276,7 @@ def test_the_migration_environment_finds_the_checks_database_however_it_looks_fo
 ) -> None:
     project = make_suite(with_urls, LINEAR, variant=variant)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     upgrades = project.upgrades()
@@ -292,7 +293,7 @@ def test_an_env_that_connects_elsewhere_fails_naming_both_databases_and_changes_
 ) -> None:
     make_suite(with_urls, LINEAR, env=env_source(repr(decoy.raw)))
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -315,7 +316,7 @@ def test_the_comparison_is_guarded_as_the_walk_is(
     env = env_source(f"({decoy.raw!r} if _count else os.environ['DATABASE_URL'])", prelude=prelude)
     project = make_suite(with_urls, (CREATE_WIDGETS,), env=env)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     assert [entry.revision for entry in project.upgrades()] == ["0001"], "the walk was right"
@@ -341,7 +342,7 @@ def test_the_runners_environment_is_the_processs_with_only_the_listed_changes(
     }
     project = make_suite(with_urls, LINEAR, settings, conftest=COPY_THE_URL)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     entry = project.upgrades()[0]
@@ -374,7 +375,7 @@ def test_a_variable_the_conftest_copied_from_the_own_url_is_caught_with_advice(
         conftest=COPY_THE_URL + RECORD_OWN_DATABASE,
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     own, tables = own_database_of(with_urls.path)
@@ -396,7 +397,7 @@ def test_a_percent_encoded_password_survives_the_runner(
     monkeypatch.setenv("TEST_DATABASE_URL", with_password(BASE, "p%40ss"))
     project = make_suite(with_urls, LINEAR, variant=variant)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     entry = project.upgrades()[0]
@@ -411,7 +412,7 @@ def test_under_xdist_both_tests_pass_and_no_database_is_left(
 ) -> None:
     project = make_suite(with_urls, LINEAR)
 
-    result = with_urls.runpytest_subprocess("-n", "2")
+    result = with_urls.runpytest_subprocess("-n", "2", *WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK
@@ -430,7 +431,7 @@ def test_under_xdist_each_configuration_line_is_printed_once(
         {"suite_migration_compare": "false", "suite_required_kinds": ["database", "integration"]},
     )
 
-    result = with_urls.runpytest_subprocess("-n", "2")
+    result = with_urls.runpytest_subprocess("-n", "2", *WITHOUT_STAIRWAY)
 
     assert result.ret == pytest.ExitCode.OK
     deviations = [line for line in report_lines(result) if line.startswith("DEVIATION")]

@@ -10,6 +10,7 @@ import pytest
 from alembic_projects import (
     ADD_COLOR,
     CREATE_WIDGETS,
+    WITHOUT_STAIRWAY,
     Rev,
     assert_counts,
     failures,
@@ -56,7 +57,7 @@ def test_two_heads_fail_naming_both_ids_and_the_configuration_file(
 
     result = without_database.runpytest_subprocess()
 
-    result.assert_outcomes(passed=1, failed=1, skipped=1)
+    result.assert_outcomes(passed=1, failed=1, skipped=2)
     text = failures(result)
     assert "left_head" in text
     assert "right_head" in text
@@ -74,7 +75,7 @@ def test_two_heads_do_not_hide_the_models_comparison(with_urls: pytest.Pytester)
     )
     make_suite(with_urls, heads)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -98,9 +99,9 @@ def test_a_chain_that_cannot_be_read_fails_every_collected_test_at_setup(
 
     result = without_database.runpytest_subprocess()
 
-    assert_counts(result, passed=1, failed=2)
+    assert_counts(result, passed=1, failed=3)
     text = failures(result)
-    assert text.count("this revision cannot be imported") >= 2
+    assert text.count("this revision cannot be imported") >= 3
     assert "setup" in text
     assert "alembic.ini" in text
     assert "suite_policy/" not in text
@@ -113,7 +114,7 @@ def test_a_chain_that_cannot_be_read_does_not_fail_a_test_that_is_not_collected(
 
     result = without_database.runpytest_subprocess()
 
-    assert_counts(result, passed=1, failed=1)
+    assert_counts(result, passed=1, failed=2)
     assert "this revision cannot be imported" in failures(result)
 
 

@@ -16,10 +16,12 @@ import json
 import re
 import textwrap
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
+from postgres_server import BASE_NAME
 
 WITNESS_FILE = "witness.jsonl"
 WATCHED = (
@@ -46,6 +48,8 @@ class Rev:
     file: str = ""
     header: str = ""
     witness: bool = True
+    depends: tuple[str, ...] = ()
+    no_downgrade: bool = False
 
     @property
     def filename(self) -> str:
@@ -71,6 +75,140 @@ ADD_COLOR = Rev(
     downgrade='op.drop_column("widgets", "color")',
     file="0002_add_color.py",
 )
+
+
+# --- Revisions whose downgrades hold the stairway's rule -----------------------------------------
+#
+# A downgrade that drops a table or column holding rows the check put in is destructive, so a chain
+# the stairway passes has downgrades that refuse while such data is there. These builders write
+# them; the revision modules carry ``refuse_if``, ``saw`` and ``witness``.
+
+
+def seeing(tables: tuple[str, ...]) -> str:
+    """The start of an upgrade that counts the rows of ``tables`` (``Project.counts("before")``)."""
+    return f"saw('before', *{tables!r})\n" if tables else ""
+
+
+def sql(statement: str) -> str:
+    """A line of a revision body that runs ``statement`` with ``op.execute``."""
+    return f"op.execute({statement!r})"
+
+
+def refusing_rows(table: str, kept: int = 0) -> str:
+    """A line that refuses while ``table`` holds more than ``kept`` rows."""
+    query = f"select (select count(*) from {table}) > {kept}"
+    return f"refuse_if({query!r}, {table + ' still holds rows'!r})"
+
+
+def table_rev(
+    revision: str,
+    down: tuple[str, ...],
+    table: str,
+    columns: str,
+    *,
+    file: str = "",
+    seeds: str = "",
+    kept: int = 0,
+    after: str = "",
+    header: str = "",
+    depends: tuple[str, ...] = (),
+    observe: tuple[str, ...] = (),
+) -> Rev:
+    """A revision that creates ``table`` (``seeds``: further statements of the upgrade) and whose
+    downgrade refuses while the table holds more than ``kept`` rows, then drops it. ``observe``
+    names tables whose rows are counted when the upgrade starts."""
+    upgrade = seeing(observe) + sql(f"create table {table} ({columns})")
+    upgrade += "\n" + seeds if seeds else ""
+    downgrade = refusing_rows(table, kept) + "\n" + (after + "\n" if after else "")
+    downgrade += sql(f"drop table {table}")
+    return Rev(
+        revision,
+        down,
+        upgrade=upgrade,
+        downgrade=downgrade,
+        file=file or f"{revision}_{table.rpartition('.')[2]}.py",
+        header=header,
+        depends=depends,
+    )
+
+
+def column_rev(
+    revision: str,
+    down: tuple[str, ...],
+    table: str,
+    column: str,
+    definition: str,
+    *,
+    file: str = "",
+    header: str = "",
+    observe: tuple[str, ...] = (),
+) -> Rev:
+    """A revision that adds a column and whose downgrade refuses while any row holds a value in it,
+    then drops it."""
+    guard = f"select exists (select 1 from {table} where {column} is not null)"
+    return Rev(
+        revision,
+        down,
+        upgrade=seeing(observe) + sql(f"alter table {table} add column {column} {definition}"),
+        downgrade=(
+            f"refuse_if({guard!r}, {column + ' still holds values'!r})\n"
+            + sql(f"alter table {table} drop column {column}")
+        ),
+        file=file or f"{revision}_{column}.py",
+        header=header,
+    )
+
+
+def data_rev(
+    revision: str,
+    down: tuple[str, ...],
+    up: str,
+    undo: str = "",
+    *,
+    file: str = "",
+    depends: tuple[str, ...] = (),
+    observe: tuple[str, ...] = (),
+) -> Rev:
+    """A revision that changes rows and no schema: ``up`` and ``undo`` are SQL statements."""
+    return Rev(
+        revision,
+        down,
+        upgrade=seeing(observe) + sql(up),
+        downgrade=sql(undo) if undo else "pass",
+        file=file or f"{revision}_data.py",
+        depends=depends,
+    )
+
+
+def probe_rev(
+    revision: str, down: tuple[str, ...], *tables: str, file: str = "", header: str = ""
+) -> Rev:
+    """A revision that changes nothing and records what ``tables`` hold when it is upgraded: the
+    test reads it with ``Project.rows``."""
+    return Rev(
+        revision,
+        down,
+        upgrade=(
+            f"for table in {tuple(tables)!r}:\n"
+            "    found = op.get_bind().exec_driver_sql(\n"
+            "        'select row_to_json(t)::text from ' + table + ' t order by 1'\n"
+            "    )\n"
+            "    witness('rows', table=table, rows=[row[0] for row in found])"
+        ),
+        file=file or f"{revision}_probe.py",
+        header=header,
+    )
+
+
+SAFE_CREATE_WIDGETS = table_rev(
+    "0001",
+    (),
+    "widgets",
+    "id integer primary key, name text not null",
+    file="0001_create_widgets.py",
+)
+SAFE_ADD_COLOR = column_rev("0002", ("0001",), "widgets", "color", "text", file="0002_add_color.py")
+SAFE_LINEAR = (SAFE_CREATE_WIDGETS, SAFE_ADD_COLOR)
 
 MODELS = """
 from sqlalchemy import Column, Integer, MetaData, Table, Text
@@ -124,9 +262,22 @@ def env_source(
     models: bool = True,
     prelude: str = "",
     include_object: str = "",
+    connected: str = "",
+    configure: str = "",
 ) -> str:
-    """The text of a synchronous ``env.py`` that connects to ``url`` (a Python expression)."""
+    """The text of a synchronous ``env.py`` that connects to ``url`` (a Python expression).
+
+    ``connected`` is code run on the connection before Alembic is configured, and ``configure`` is
+    further arguments to ``context.configure`` (``version_table="…"``).
+    """
     options = ", include_object=include_object" if include_object else ""
+    if configure:
+        options += f", {configure}"
+    ran = (
+        textwrap.indent(textwrap.dedent(connected).strip("\n"), "        ") + "\n"
+        if connected
+        else ""
+    )
     return (
         "import os\n"
         "\n"
@@ -145,6 +296,7 @@ def env_source(
         + "def run_migrations_online():\n"
         + f"    engine = create_engine(_driver({url}), poolclass=pool.NullPool)\n"
         + "    with engine.connect() as connection:\n"
+        + ran
         + "        context.configure(\n"
         + f"            connection=connection, target_metadata=target_metadata{options}\n"
         + "        )\n"
@@ -179,6 +331,7 @@ VARIANTS = {
 
 def _revision_source(rev: Rev, witness: Path) -> str:
     down = repr(rev.down[0]) if len(rev.down) == 1 else repr(rev.down or None)
+    depends = rev.depends or None
     head = (
         '"""Revision ' + rev.id + '."""\n'
         "import json\n"
@@ -190,7 +343,7 @@ def _revision_source(rev: Rev, witness: Path) -> str:
         f"revision = {rev.id!r}\n"
         f"down_revision = {down}\n"
         "branch_labels = None\n"
-        "depends_on = None\n"
+        f"depends_on = {depends!r}\n"
     )
     if rev.witness:
         head += (
@@ -209,8 +362,30 @@ def _revision_source(rev: Rev, witness: Path) -> str:
             '    with open(WITNESS, "a") as log:\n'
             '        log.write(json.dumps(entry) + "\\n")\n'
             "\n\n"
+            "def saw(label, *tables):\n"
+            "    bind = op.get_bind()\n"
+            "    counts = {\n"
+            '        table: bind.exec_driver_sql("select count(*) from " + table).scalar()\n'
+            "        for table in tables\n"
+            "    }\n"
+            '    witness("saw", label=label, counts=counts)\n'
+            "\n\n"
+            "def found_versions():\n"
+            "    bind = op.get_bind()\n"
+            "    found = bind.exec_driver_sql(\"select to_regclass('public.alembic_version')\")\n"
+            "    if found.scalar() is None:\n"
+            "        return None\n"
+            '    rows = bind.exec_driver_sql("select version_num from public.alembic_version")\n'
+            "    return sorted(row[0] for row in rows)\n"
+            "\n\n"
             'witness("import")\n'
         )
+    head += (
+        "\n\n"
+        "def refuse_if(query, message):\n"
+        "    if op.get_bind().exec_driver_sql(query).scalar():\n"
+        "        raise RuntimeError(message)\n"
+    )
     head += "\n" + textwrap.dedent(rev.header).strip("\n") + "\n\n\n"
     seen = ""
     if rev.witness:
@@ -220,20 +395,24 @@ def _revision_source(rev: Rev, witness: Path) -> str:
             '        "upgrade",\n'
             '        database=bind.exec_driver_sql("select current_database()").scalar(),\n'
             '        lock_timeout=bind.exec_driver_sql("show lock_timeout").scalar(),\n'
+            "        versions=found_versions(),\n"
+            "    )\n"
+        )
+    undone = ""
+    if rev.witness:
+        undone = (
+            "    bind = op.get_bind()\n"
+            "    witness(\n"
+            '        "downgrade",\n'
+            '        database=bind.exec_driver_sql("select current_database()").scalar(),\n'
             "    )\n"
         )
     upgrade = textwrap.indent(textwrap.dedent(rev.upgrade).strip("\n"), "    ")
     downgrade = textwrap.indent(textwrap.dedent(rev.downgrade).strip("\n"), "    ")
-    return (
-        head
-        + "def upgrade():\n"
-        + seen
-        + upgrade
-        + "\n\n\n"
-        + "def downgrade():\n"
-        + downgrade
-        + "\n"
-    )
+    source = head + "def upgrade():\n" + seen + upgrade + "\n"
+    if not rev.no_downgrade:
+        source += "\n\n" + "def downgrade():\n" + undone + downgrade + "\n"
+    return source
 
 
 @dataclass(frozen=True)
@@ -247,6 +426,12 @@ class Seen:
     env: dict[str, str | None]
     database: str = ""
     lock_timeout: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    """Whatever else the revision recorded: ``label`` and ``counts`` of ``saw``, ``table`` and
+    ``rows`` of a probe."""
+
+
+_KNOWN = ("event", "revision", "pid", "cwd", "env", "database", "lock_timeout")
 
 
 @dataclass(frozen=True)
@@ -274,6 +459,7 @@ class Project:
                     env={str(k): (None if v is None else str(v)) for k, v in raw["env"].items()},
                     database=str(raw.get("database") or ""),
                     lock_timeout=str(raw.get("lock_timeout") or ""),
+                    data={k: v for k, v in raw.items() if k not in _KNOWN},
                 )
             )
         return found
@@ -283,6 +469,36 @@ class Project:
 
     def imports(self) -> list[Seen]:
         return [entry for entry in self.seen() if entry.event == "import"]
+
+    def events(self, event: str, revision: str = "") -> list[Seen]:
+        """The entries of one kind (``upgrade``, ``downgrade``, ``saw``, ``rows``), in order."""
+        return [
+            entry
+            for entry in self.seen()
+            if entry.event == event and (not revision or entry.revision == revision)
+        ]
+
+    def downgrades(self, revision: str = "") -> list[Seen]:
+        return self.events("downgrade", revision)
+
+    def upgrades_of(self, revision: str) -> list[Seen]:
+        return self.events("upgrade", revision)
+
+    def counts(self, label: str, revision: str = "") -> list[dict[str, int]]:
+        """The row counts ``saw(label, …)`` recorded, one dict per call, in order."""
+        return [
+            {str(k): int(v) for k, v in entry.data["counts"].items()}
+            for entry in self.events("saw", revision)
+            if entry.data.get("label") == label
+        ]
+
+    def rows(self, table: str, revision: str = "") -> list[list[dict[str, Any]]]:
+        """The contents a probe recorded for ``table``: per call, each row as a dict."""
+        return [
+            [json.loads(row) for row in entry.data["rows"]]
+            for entry in self.events("rows", revision)
+            if entry.data.get("table") == table
+        ]
 
 
 def build_project(
@@ -338,7 +554,8 @@ AUTO = "models that match the revisions of this module"
 
 def matching_models(revisions: Sequence[Rev]) -> str:
     """The models the two standard revisions build: with the colour once ``ADD_COLOR`` is in."""
-    return MODELS_WITH_COLOR if ADD_COLOR in revisions else MODELS
+    colored = ADD_COLOR in revisions or SAFE_ADD_COLOR in revisions
+    return MODELS_WITH_COLOR if colored else MODELS
 
 
 def make_suite(
@@ -581,3 +798,157 @@ def with_password(url: str, password: str) -> str:
     if not at:
         return f"{head}://:{password}@{user}"
     return f"{head}://{user.partition(':')[0]}:{password}@{location}"
+
+
+# --- The stairway ------------------------------------------------------------------------------
+
+# An env.py that keeps Alembic's version table under a name and in a schema of the product's own.
+CUSTOM_VERSION_ENV = env_source(
+    models=False,
+    connected=(
+        "connection.exec_driver_sql('create schema if not exists meta')\nconnection.commit()"
+    ),
+    configure='version_table="schema_history", version_table_schema="meta"',
+)
+
+# env.py names a search path whose first schema a revision creates later. Alembic's table is made
+# before that, so it is in the next schema of the path, ``public``, and stays there: the schema the
+# connection holds by default (``current_schema()``) changes with the revision, the table does not.
+SEARCH_PATH_ENV = env_source(
+    models=False,
+    connected="connection.exec_driver_sql('set search_path to app, public')\nconnection.commit()",
+)
+CREATES_THE_FIRST_SCHEMA = Rev(
+    "0001",
+    upgrade=sql("create schema app") + "\n" + sql("create table items (id integer primary key)"),
+    downgrade=(
+        refusing_rows("app.items")
+        + "\n"
+        + sql("drop table app.items")
+        + "\n"
+        + sql("drop schema app")
+    ),
+    file="0001_app.py",
+)
+
+STAIRWAY = "alembic.ini::stairway"
+# Leaves the stairway out of a run: the tests of the first part ask about the other two tests.
+WITHOUT_STAIRWAY = ("-k", "not stairway")
+STAIRWAY_DATABASE = re.compile(rf"^{BASE_NAME}_t[0-9a-z]+_[0-9a-f]{{4}}_(?:main|gw\d+)_mig1$")
+MODELS_NODE = "alembic.ini::models_match"
+ONE_HEAD_NODE = "alembic.ini::one_head"
+
+
+def stairway_suite(
+    pytester: pytest.Pytester,
+    revisions: Sequence[Rev],
+    settings: Mapping[str, str | Sequence[str] | None] | None = None,
+    *,
+    env: str | None = None,
+    models: str | None = None,
+    conftest: str = "",
+    config: str = "alembic.ini",
+    ini_extra: str = "",
+    files: Mapping[str, str] | None = None,
+) -> Project:
+    """An inner suite for the stairway: its ``env.py`` reads ``DATABASE_URL`` and, unless ``models``
+    is given, has no target metadata (the stairway does not compare with the models)."""
+    return make_suite(
+        pytester,
+        revisions,
+        settings,
+        env=env if env is not None else env_source(models=models is not None),
+        models=models,
+        conftest=conftest,
+        config=config,
+        ini_extra=ini_extra,
+        files=files,
+    )
+
+
+def run_stairway(pytester: pytest.Pytester, *args: str) -> pytest.RunResult:
+    """Run the inner suite's stairway alone."""
+    return pytester.runpytest_subprocess(STAIRWAY, *args)
+
+
+def deviation_lines(result: pytest.RunResult) -> list[str]:
+    """Every deviation line of the report."""
+    return [line for line in report_lines(result) if line.startswith("DEVIATION")]
+
+
+def summary_lines_of(result: pytest.RunResult) -> list[str]:
+    """The lines that say how far the stairway got: a line about the stairway that holds two
+    numbers joined by ``of``, ``/`` or ``out of`` (revisions walked out of the chain's)."""
+    return [
+        line
+        for line in report_lines(result)
+        if "stairway" in line.lower()
+        and not line.startswith("DEVIATION")
+        and re.search(r"\b\d+\s*(?:of|/|out of)\s*\d+\b", line)
+    ]
+
+
+def refusals_counted(line: str, number: int) -> bool:
+    """The line says ``number`` refusals, as ``2 refusals`` or ``refusals: 2``."""
+    return bool(
+        re.search(rf"\b{number}\s+refus", line, re.IGNORECASE)
+        or re.search(rf"refus\w*\W{{1,3}}{number}\b", line, re.IGNORECASE)
+    )
+
+
+def about(lines: Sequence[str], *words: str) -> list[str]:
+    """The lines that hold every one of ``words``."""
+    return [line for line in lines if all(word in line for word in words)]
+
+
+def assert_failed_at(text: str, step: str, revision: str = "", file: str = "") -> None:
+    """A failure says the step, and for a failed revision its id and its file, with no traceback."""
+    assert re.search(rf"\bstep {re.escape(step)}\b", text), text
+    if revision:
+        assert revision in text, text
+    if file:
+        assert file in text, text
+    assert "Traceback" not in text, text
+    assert "suite_policy/" not in text, text
+
+
+HOOK_RECORDER = """
+import json
+
+
+def pytest_suite_migration_rows(revision, table, serial):
+    with open("hook_calls.jsonl", "a") as log:
+        log.write(json.dumps({"revision": revision, "table": table, "serial": serial}) + "\\n")
+    return answer(revision, table, serial)
+"""
+
+
+def hook_conftest(answer: str, prelude: str = "") -> str:
+    """A ``conftest.py`` whose hook records every call in ``hook_calls.jsonl`` and gives what the
+    body ``answer`` returns; ``answer`` sees ``revision``, ``table`` and ``serial``. ``prelude`` is
+    module-level code ``answer`` may use."""
+    body = textwrap.indent(textwrap.dedent(answer).strip("\n"), "    ")
+    before = textwrap.dedent(prelude).strip("\n")
+    return HOOK_RECORDER + before + "\n\n\ndef answer(revision, table, serial):\n" + body + "\n"
+
+
+def hook_calls(root: Path) -> list[dict[str, Any]]:
+    """The calls the hook of ``hook_conftest`` recorded, in order."""
+    path = root / "hook_calls.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+SLEEP = "import time\ntime.sleep({seconds})"
+
+
+def sleeper(revision: str, down: str, seconds: float, *, undo: float = 0.0) -> Rev:
+    """A revision that changes no schema and sleeps in its upgrade (and in its downgrade)."""
+    return Rev(
+        revision,
+        (down,) if down else (),
+        upgrade=SLEEP.format(seconds=seconds),
+        downgrade=SLEEP.format(seconds=undo) if undo else "pass",
+        file=f"{revision}_sleeps.py",
+    )

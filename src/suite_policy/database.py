@@ -123,7 +123,7 @@ def own_database_name(base: str, run: str, worker: str) -> str:
 
 # A process's own database, the run's template, or the database of the migration check of a process.
 _OWN_NAME = re.compile(
-    r"^(?P<head>.*)_t(?P<stamp>[0-9a-z]+)_[0-9a-f]{4}_(?:gw\d+|main|tmpl)(?:_mig2)?$"
+    r"^(?P<head>.*)_t(?P<stamp>[0-9a-z]+)_[0-9a-f]{4}_(?:gw\d+|main|tmpl)(?:_mig[12])?$"
 )
 _RUN_ID = re.compile(r"^t(?P<stamp>[0-9a-z]+)_[0-9a-f]{4}$")
 

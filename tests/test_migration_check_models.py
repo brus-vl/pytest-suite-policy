@@ -16,6 +16,7 @@ from alembic_projects import (
     LOWER_THE_HANG_FLOOR,
     MODELS_WITH_AUDIT_LOG,
     MODELS_WITH_COLOR,
+    WITHOUT_STAIRWAY,
     Rev,
     assert_counts,
     check_deviations,
@@ -48,7 +49,7 @@ def _sleeper(revision: str, down: str, seconds: float) -> Rev:
 def test_models_that_match_the_migrations_pass(with_urls: pytest.Pytester) -> None:
     make_suite(with_urls, LINEAR, models=MODELS_WITH_COLOR)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK
@@ -59,7 +60,7 @@ def test_a_model_column_no_migration_adds_fails_the_comparison_with_alembics_lis
 ) -> None:
     make_suite(with_urls, (CREATE_WIDGETS,), models=MODELS_WITH_COLOR)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -80,7 +81,7 @@ def test_objects_env_excludes_through_include_object_are_not_compared(
     env = env_source(include_object=EXCLUDE_AUDIT_LOG if excluded else "")
     make_suite(with_urls, (CREATE_WIDGETS,), env=env, models=MODELS_WITH_AUDIT_LOG)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     if excluded:
         result.assert_outcomes(passed=3)
@@ -107,7 +108,7 @@ def test_leaving_the_comparison_out_removes_the_test_and_prints_a_deviation(
     assert "alembic.ini::one_head" in ids
     assert "alembic.ini::models_match" not in ids
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2)
     assert result.ret == pytest.ExitCode.OK
@@ -120,7 +121,7 @@ def test_an_env_without_target_metadata_fails_saying_what_to_do(
 ) -> None:
     make_suite(with_urls, (CREATE_WIDGETS,), env=env_source(models=False), models=None)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -149,7 +150,7 @@ def test_an_env_and_revisions_that_print_and_log_a_lot_neither_break_nor_stall_t
     )
     make_suite(with_urls, noisy, env=env_source(prelude=NOISE), models=MODELS_WITH_COLOR)
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK
@@ -168,7 +169,7 @@ def test_what_a_revision_printed_before_it_failed_is_in_the_failure(
     )
     make_suite(with_urls, (CREATE_WIDGETS, refuses))
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -190,7 +191,7 @@ def test_a_failed_upgrade_names_the_step_the_revision_its_file_and_the_databases
     )
     make_suite(with_urls, (CREATE_WIDGETS, explodes))
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     text = failures(result)
@@ -214,7 +215,7 @@ def test_a_failure_of_no_revision_shows_the_configuration_file_of_a_subfolder(
         models=MODELS_WITH_COLOR,
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=2, failed=1)
     assert "db/alembic.ini" in failures(result)
@@ -235,7 +236,7 @@ def test_the_budget_is_the_migration_budget_times_the_number_of_revisions(
     )
     make_suite(with_urls, chain, {"suite_budgets": "migration=2"})
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.OK, report_lines(result)
@@ -253,7 +254,7 @@ def test_the_budget_set_at_setup_follows_the_budget_factor(
         {"suite_budgets": "migration=0.5"},
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)
     assert result.ret == pytest.ExitCode.TESTS_FAILED
@@ -284,7 +285,7 @@ def test_a_walk_that_could_outlive_the_stale_bound_fails_at_setup_naming_the_set
         conftest=QUICK_PHASES,
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     assert_counts(result, passed=2, failed=1)
     text = failures(result)
@@ -302,6 +303,6 @@ def test_a_walk_inside_the_stale_bound_runs(with_urls: pytest.Pytester) -> None:
         conftest=QUICK_PHASES,
     )
 
-    result = with_urls.runpytest_subprocess()
+    result = with_urls.runpytest_subprocess(*WITHOUT_STAIRWAY)
 
     result.assert_outcomes(passed=3)

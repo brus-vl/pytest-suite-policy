@@ -410,6 +410,13 @@ class Aggregator:
                 stats.footprint_tests += 1
             if report.passed and isinstance(limit, int | float) and 0 < limit < report.duration:
                 state.overruns.append((report.nodeid, report.duration, float(limit)))
+            for name, lines in (
+                (migration_check.DEVIATION_PROPERTY, state.migration_deviations),
+                (migration_check.SUMMARY_PROPERTY, state.migration_summary),
+            ):
+                found = properties.get(name)
+                if isinstance(found, list):
+                    lines.extend(str(line) for line in found)
         skipped = report.skipped and not hasattr(report, "wasxfail")
         if skipped and kind in self.settings.required_kinds:
             state.skipped_required.append((report.nodeid, _skip_reason(report)))

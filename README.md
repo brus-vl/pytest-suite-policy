@@ -37,7 +37,7 @@ touch a database works without either.
 
 ```toml
 [dependency-groups]
-dev = ["pytest-suite-policy[sqlalchemy]>=0.7,<0.8"]
+dev = ["pytest-suite-policy[sqlalchemy]>=0.8,<0.9"]
 
 [tool.pytest.ini_options]
 strict = true
@@ -50,7 +50,7 @@ The `postgres` extra brings psycopg 3, enough for a database per process; `sqlal
 transaction fixtures; `alembic` adds Alembic for [the migration check](#the-migration-check). To use a version that is not on PyPI yet, pin a tag of this repository:
 
 ```toml
-dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.7.0"]
+dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.8.0"]
 ```
 
 It needs Python 3.12 or later and pytest 9 or later. The hard limit on hanging tests needs `SIGALRM`, so it is
@@ -262,10 +262,14 @@ suite_migration_check = "alembic"
 suite_alembic_config = "alembic.ini"  # the default, relative to the rootdir
 ```
 
-The Alembic configuration file is then collected as a test file holding two tests of the `migration` kind:
+The Alembic configuration file is then collected as a test file holding three tests of the `migration` kind:
 
 - **`one_head`** — the chain has exactly one head. Two heads mean two branches nobody merged, and
   `alembic upgrade head` refuses them on deploy. An empty chain fails too.
+- **`stairway`** — from an empty database, every revision in the order Alembic applies it (bases first, every
+  revision after the revisions it comes down from and those it names in `depends_on`) is walked in five steps:
+  upgraded to with rows in the tables, filled, downgraded, upgraded to again, and the empty tables filled again so
+  the next revision upgrades with rows everywhere. Described in detail below.
 - **`models_match`** — every revision is applied, in order, to a fresh empty database, and Alembic's comparison of
   the product's `target_metadata` with that database finds nothing, as `alembic check` does. A model changed
   without a revision, or a revision that builds something the models do not hold, fails here.
@@ -274,8 +278,76 @@ The Alembic configuration file is then collected as a test file holding two test
 
 A run without arguments (from `testpaths`, or from the rootdir when there are none) collects the file next to the
 suite's own tests, under xdist too; `pytest alembic.ini` runs the check alone, and a run that names other paths, or
-starts in a subfolder of the rootdir, does not collect it. A failure names its step — `setup`, `upgrade` or `comparison` — with the error Alembic or the
-database gave; a failed upgrade names the revision and its file. The package's own code is left out of it.
+starts in a subfolder of the rootdir, does not collect it. A failure names its step — `setup`, `upgrade`, `rows`,
+`downgrade`, `re-upgrade` or `comparison` — with the error Alembic or the database gave; a failure of a revision
+names the revision and its file, and in the stairway also the revisions after it that were not checked and the
+tables the walk emptied earlier. The package's own code is left out of it.
+
+#### The stairway
+
+For each revision, with `P` the schema before it:
+
+1. **`upgrade`** — the revision is upgraded to with rows in every table. An upgrade that fails only because rows
+   are present (a `NOT NULL` column without a default, say) fails here with the database's error.
+2. **`rows`** — every table the revision created (a new name, or a table built anew under an old one) or changed
+   (any column, constraint, index or trigger) and every
+   empty table gets one row. Tables are filled in the order their foreign keys point, in one transaction with
+   constraints deferred. Every column gets a value of its type — nullable ones too, so a dropped column is seen to
+   have held data — except identity columns, generated columns and columns whose default draws from a sequence. A
+   nullable key pointing at its own table is left NULL; a one-to-one key takes a referenced row nothing points at
+   yet, and a new one is put into the referenced table when there is none. A partitioned table is filled through
+   its parent; Alembic's version table, wherever `env.py` puts it, gets nothing. Values come from one counter, so
+   they do not repeat in one walk while their type has room: booleans and enum values take the first value of
+   their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
+   so a unique column of such a type gets its values from the hook. A
+   table that cannot be filled fails here, naming it with the database's error; a cycle of keys that may not be
+   null names the tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
+   elsewhere — fails here too, since the check could not find the row again.
+3. **`downgrade`** — the revision alone is undone (a merge un-merges into its parents; what it names in
+   `depends_on` stays applied). The schema after it must be `P` — schemas, extensions and their versions, tables
+   and partitioning, columns with type, nullability, default, identity and generation, constraints, indexes, types,
+   sequences, views, functions, triggers and the rows of the version table; column order, sequence positions,
+   objects owned by an extension and system schemas are not compared. And it must not drop a table or column
+   holding data the check put in: one that existed before the revision counts everything it held, one the revision
+   created counts only what was added after its upgrade, so rows the revision seeded are its own to remove. Which
+   is which is judged by the object's identity in the catalogue, not its name. Every table counts the rows and
+   values that lie in it: a partitioned table holds none of its own, so dropping it, or a column of it, counts each
+   partition with it, and a partition detached and kept, or attached back, lost nothing. A stored generated column
+   holds nothing the check put in. A table or column dropped and created again counts as dropped; one renamed does
+   not. A downgrade that raises,
+   having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill —
+   found by the table's primary key, so the product's own triggers may have rewritten them; rows they already
+   removed are counted as gone — and tries again, then empties the revision's tables and the tables whose keys
+   point at them, and tries once more. When a foreign key keeps the rows from being removed one by one (an audit
+   row a trigger added that points at them, say), they are left in place and the check goes straight to emptying
+   the tables.
+   One that raises after changing something, or still raises on emptied tables, fails. A revision with no
+   module-level `downgrade` function fails here before any attempt.
+4. **`re-upgrade`** — the revision is upgraded to again, and the schema must equal the first upgrade's: a default
+   computed when the upgrade ran fails here.
+5. The empty tables are filled again.
+
+A revision whose downgrade drops data on purpose declares it with a module-level string constant, read from the
+file without importing it:
+
+```python
+DESTRUCTIVE_DOWNGRADE = "the audit trail before this revision is archived elsewhere"
+```
+
+The walk then passes the drop, and the report prints a deviation with the revision, what it dropped and the
+reason, or says it dropped nothing. An empty string, or an assignment inside a function, a class or a condition,
+declares nothing; two module-level assignments fail `setup`. A revision shipped without its source declares it as
+the module's attribute.
+
+Revisions released before downgrades were required are listed in `suite_migration_forward_only`: each is upgraded
+with rows present and filled, never downgraded or upgraded again, and printed as a deviation. The list may hold
+only the oldest part of the history: an id that is not a revision, an id listed twice, or a listed revision that
+comes down from or depends on an unlisted one fails `setup`.
+
+Where generated values do not fit — a check constraint, a format, a cycle of deferrable keys — the product gives
+rows through the hook `pytest_suite_migration_rows` (see Hooks). The report prints one line per run with the number
+of revisions walked out of the chain's, the time of the walk, the refusals and the slowest revision with its time,
+also when the walk failed or was interrupted by its hard limit.
 
 How it runs:
 
@@ -288,16 +360,17 @@ How it runs:
   imported and nothing can connect. Without a test database the variables are removed. The runner does not put the
   rootdir first on `sys.path`, so a product's own package named `alembic` does not shadow the library; the
   product's paths come from Alembic's `prepend_sys_path`, as on the command line.
-- **In a database of its own.** `models_match` creates a database next to the source database, named like the
-  process's own with `_mig2` at the end, and drops it in teardown, whatever the outcome. The stale cleanup
-  recognises it by the same age rule.
+- **In a database of its own.** `stairway` and `models_match` each create a database next to the source
+  database, named like the process's own with `_mig1` and `_mig2` at the end, and drop it in teardown, whatever
+  the outcome. The stale cleanup recognises them by the same age rule.
 - **Every command proves where it landed.** Before the first migration step, and before the comparison, the
   runner asks the migration connection for `current_database()`. If it is not the check's database — say, the
   product's `conftest.py` copied the process's URL into a variable the package does not redirect — the test fails
   before any step runs there, naming both databases and the setting to list the variable in.
-- **Under its own budget.** The budget of `models_match` is the `migration` budget times the number of revisions.
-  A run that has been going so long that this test could outlive `suite_database_stale_hours` fails its setup,
-  since another run's stale cleanup could drop the database while it works.
+- **Under its own budget.** The budget of `stairway` and of `models_match` is the `migration` budget times the
+  number of revisions. A run that has been going so long that such a test could outlive
+  `suite_database_stale_hours` fails its setup, since another run's stale cleanup could drop the database while it
+  works.
 
 The report prints a deviation when the configuration file is there and the check is off, when `models_match` is
 left out, and when `migration` is not in `suite_required_kinds`, since then a skipped test of the check does not
@@ -347,6 +420,7 @@ matches the rules above.
 | `suite_migration_check` | empty: the migration check is off; `alembic` turns it on |
 | `suite_alembic_config` | `alembic.ini`: the Alembic configuration file the check reads, relative to the rootdir |
 | `suite_migration_compare` | `true`; `false` leaves `models_match` out, and the report says so |
+| `suite_migration_forward_only` | none: ids of revisions released before downgrades were required; the stairway upgrades them with rows present and never undoes them, and the report prints each as a deviation |
 
 Environment variables the package reads: `SUITE_BUDGET_FACTOR` multiplies every budget; `SUITE_POLICY_PG_BIN`
 names the directory with `initdb` and `pg_ctl` when `pg_config` is not on the path.
@@ -394,6 +468,14 @@ Called once per run with `--suite-noise`; the noisy run refuses to start without
 `("mail", "smtp://127.0.0.1:1025")` — read from the settings the second process really uses. The run refuses to
 start when one is not local; the report lists them, or says none were declared.
 
+`pytest_suite_migration_rows(revision, table, serial)`: the rows the migration check's stairway puts into `table`
+(`schema.table`) after `revision`. Asked once per table per fill, before the generator; the first answer wins.
+`None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
+the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
+never gives twice, to build unique values from. An empty list, rows that are not mappings, a column the table does
+not have, an answer that is not a list of rows, an exception the hook raises, or rows the database refuses fail
+step `rows`, naming the table.
+
 `pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
 singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.
 
@@ -429,8 +511,17 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
 - A `database` test that commits through the product's own fixture rather than the package's is not caught.
 - Async SQLAlchemy fixtures; the product builds them on `suite_database_url`.
 - Network failures in recorded answers (a body that trickles, a body cut short, a dropped connection).
-- The stairway of the migration check: every revision upgraded with rows in the tables, downgraded, and upgraded
-  again, the schema compared after each step.
+- The stairway cannot decide whether a downgrade should delete, keep or restore rows, so a downgrade that deletes
+  or rewrites rows without dropping a table or column, and a data-only revision whose downgrade does not undo its
+  data, are not held. Data an upgrade moved into a table or column it created counts as the revision's own: a
+  downgrade that drops such moved data without copying it back is seen only through the check's own row in it.
+- After a refused downgrade the check finds its rows by the table's primary key, or its replica identity index. A
+  table with neither is found by the rows' physical address: when the product's own trigger rewrites or deletes
+  such a row (a counter cache, say), the check cannot tell which, fails `downgrade` and asks for a primary key.
+- A table whose triggers forbid deleting or truncating its rows (an append-only journal) cannot be cleaned after a
+  refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
+  the rights of the table's owner, which the check does not take.
+- A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in

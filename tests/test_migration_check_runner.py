@@ -39,6 +39,7 @@ from suite_policy.database import (
 pytestmark = pytest.mark.integration
 
 VARIABLES = ("TEST_DATABASE_URL", "DATABASE_URL")
+PUBLIC_VERSION_TABLE = "public.alembic_version"
 LINEAR = (CREATE_WIDGETS, ADD_COLOR)
 BRANCHED = (
     Rev("base_one", file="0001_base_one.py"),
@@ -192,10 +193,12 @@ def test_apply_and_check_work_in_the_database_the_runner_was_given(
 
     with _start(project, check_url) as process:
         assert process.chain().heads == ("0002",)
-        assert process.apply(["0001"]) == Reply(ok=True)
+        assert process.apply(["0001"]) == Reply(ok=True, version_table=PUBLIC_VERSION_TABLE)
         assert _has_table(check_url, "widgets")
-        assert process.apply(["0002"]) == Reply(ok=True), "the second step builds on the first"
-        assert process.check() == Reply(ok=True)
+        assert process.apply(["0002"]) == Reply(ok=True, version_table=PUBLIC_VERSION_TABLE), (
+            "the second step builds on the first"
+        )
+        assert process.check() == Reply(ok=True, version_table=PUBLIC_VERSION_TABLE)
 
     seen = project.upgrades()
     assert [entry.revision for entry in seen] == ["0001", "0002"]

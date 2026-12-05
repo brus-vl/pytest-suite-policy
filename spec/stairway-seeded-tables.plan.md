@@ -147,7 +147,7 @@ S11. README ("The stairway" step 2, the hook, the limits), the `row_generator` m
      (0.8.1) state the behaviour; the CHANGELOG says that an empty list from the hook is no longer an error. The
      version is 0.8.1.
 
-## Superseded statements and oracle tests
+## Superseded statements and tests
 
 | Old statement | Where | Now |
 |---|---|---|
@@ -158,7 +158,7 @@ S11. README ("The stairway" step 2, the hook, the limits), the `row_generator` m
 | "every table … gets one row" | generic-migration-check plan, criterion 24 | S1–S2, S6, S9: chosen tables still get a row unless left, and each left one is reported |
 | "A table neither the generator nor the hook can fill is never skipped" | `row_generator` module docstring | S2, S6, S9 |
 
-Oracle tests whose outcome changes (oracle migrations, each with a blind pass and red-before):
+Existing tests whose expected outcome changes:
 
 - `tests/test_stairway_rows.py::test_an_empty_list_from_the_hook_fails_the_rows_step_naming_the_table` — S6.
 - `tests/test_row_generator.py::test_a_hook_that_answers_with_no_rows_fails_the_fill_and_leaves_the_table_empty`
@@ -182,9 +182,9 @@ Oracle tests whose outcome changes (oracle migrations, each with a blind pass an
 | The rest of the walk still covers the table | S8 |
 | Documented | S11 |
 
-## Intent checklist diff
+## What the feature must do
 
-The blind checklist (20 items) against the criteria:
+What the feature must do (20 items), against the criteria:
 
 | Item | Covered by / out of scope |
 |---|---|
@@ -235,6 +235,7 @@ The blind checklist (20 items) against the criteria:
 
 | # | Fork | Chosen | Why | Alternative | How to undo | Kind | Verdict |
 |---|---|---|---|---|---|---|---|
+| 1 | A table needed again in one fill for another table's key, after the hook already answered for it | The first answer holds for the whole fill: `[]` means it takes no new row (S9), `None` generates another row, rows are put in again | The hook contract says "asked once per table per fill; the first answer wins"; asking again let a later `None` undo an earlier `[]` | Ask the hook again with a new serial, as 0.8.0 did in that case | Drop the per-fill cache in `RowGenerator._ask` | technical | — |
 
 ## Out of scope
 

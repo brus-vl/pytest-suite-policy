@@ -12,6 +12,7 @@ their tables hold when they are upgraded, and by counts the downgrades take.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 from alembic_projects import (
@@ -612,6 +613,63 @@ def test_a_hook_that_raises_or_gives_what_is_not_rows_fails_the_rows_step_naming
     text = failures(result)
     assert_failed_at(text, "rows", "0001", "0001_widgets.py")
     assert "public.widgets" in text
+
+
+def test_a_hook_that_answers_with_a_number_fails_the_rows_step_naming_the_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    stairway_suite(
+        with_urls,
+        (WIDGETS,),
+        conftest=hook_conftest('return 5 if table == "public.widgets" else None'),
+    )
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0001", "0001_widgets.py")
+    assert "public.widgets" in text
+
+
+ROUTED = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table logs (id integer, msg text)"),
+            sql("create table logs_2026 () inherits (logs)"),
+            sql(
+                "create function route() returns trigger language plpgsql as"
+                " $$ begin insert into logs_2026 values (new.*); return null; end $$"
+            ),
+            sql("create trigger route before insert on logs for each row execute function route()"),
+        ]
+    ),
+    downgrade="\n".join(
+        [
+            sql("drop trigger route on logs"),
+            sql("drop function route()"),
+            sql("drop table logs_2026"),
+            sql("drop table logs"),
+        ]
+    ),
+    file="0001_routed.py",
+)
+
+
+def test_an_insert_that_returns_no_row_fails_the_rows_step_naming_the_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    """A trigger routes the row to an inheriting table and returns NULL, so the check cannot find
+    the row again to remove it: a failure of the table, not of the package."""
+    stairway_suite(with_urls, (ROUTED,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "rows", "0001", "0001_routed.py")
+    assert re.search(r"\bpublic\.logs\b", text), text
 
 
 def test_rows_the_database_refuses_fail_the_rows_step_naming_the_table(

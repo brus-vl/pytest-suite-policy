@@ -9,6 +9,7 @@ or two, so a failure names the rule that broke.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import cast
 
 import psycopg
 import pytest
@@ -546,6 +547,40 @@ def test_a_hook_that_raises_or_gives_what_is_not_rows_fails_the_fill_naming_the_
     assert _count(scratch, "roots") == 0
 
 
+def test_a_hook_that_answers_with_a_number_fails_the_fill_naming_the_table(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    _run(connection, "create table roots (id integer primary key, name text)")
+
+    with pytest.raises(CannotFill, match="roots") as raised:
+        _generator(lambda revision, table, serial: cast(Rows, 5)).fill(
+            connection, "0001", ["public.roots"]
+        )
+
+    assert raised.value.table == "public.roots"
+    assert _count(scratch, "roots") == 0
+
+
+def test_an_insert_that_returns_no_row_fails_the_fill_naming_the_table(
+    connection: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A trigger routes the row to an inheriting table and returns NULL: nothing came back to
+    find the row by, so it could not be removed again."""
+    _run(
+        connection,
+        "create table logs (id integer, msg text)",
+        "create table logs_2026 () inherits (logs)",
+        "create function route() returns trigger language plpgsql as"
+        " $$ begin insert into logs_2026 values (new.*); return null; end $$",
+        "create trigger route before insert on logs for each row execute function route()",
+    )
+
+    with pytest.raises(CannotFill, match="logs") as raised:
+        _generator().fill(connection, "0001", ["public.logs"])
+
+    assert raised.value.table == "public.logs"
+
+
 @pytest.mark.parametrize("column_type", ["jsonb", "json"])
 def test_a_mapping_the_hook_gives_for_a_json_column_is_sent_as_json(
     scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]], column_type: str
@@ -656,29 +691,156 @@ def test_delete_inserted_removes_both_sides_of_a_cycle_of_deferrable_keys(
     assert _count(scratch, "b") == 0
 
 
-def test_delete_inserted_raises_rows_moved_when_a_row_is_gone(
-    connection: psycopg.Connection[tuple[object, ...]],
+def test_delete_inserted_counts_a_keyed_row_the_product_deleted_as_gone(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
 ) -> None:
+    """The key finds nothing: the product's own trigger or key removed the row, which is no
+    failure, and the count says how many were already gone."""
     _run(connection, "create table roots (id integer primary key, name text)")
     inserted = _generator().fill(connection, "0001", ["public.roots"])
     _run(connection, "delete from roots")
 
-    with pytest.raises(RowsMoved):
-        delete_inserted(connection, inserted)
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 1
+    assert _count(scratch, "roots") == 0
 
 
-def test_delete_inserted_raises_rows_moved_when_a_row_was_rewritten_elsewhere(
+def test_delete_inserted_finds_a_keyed_row_the_product_rewrote_by_its_key(
     scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
 ) -> None:
-    """An update writes a new version of the row at another address: the recorded one is stale."""
+    """An update writes a new version of the row at another address; the key still finds it."""
     _run(connection, "create table roots (id integer primary key, name text)")
     inserted = _generator().fill(connection, "0001", ["public.roots"])
     _run(connection, "update roots set name = name || '!'")
 
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 0
+    assert _count(scratch, "roots") == 0
+
+
+def test_delete_inserted_counts_only_the_rows_that_are_gone(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    _run(connection, "create table codes (id integer primary key, code text)")
+    rows = [{"id": 501}, {"id": 502}, {"id": 503}]
+    inserted = _generator(lambda revision, table, serial: rows).fill(
+        connection, "0001", ["public.codes"]
+    )
+    _run(connection, "delete from codes where id = 502")
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 1
+    assert _count(scratch, "codes") == 0
+
+
+def test_delete_inserted_removes_both_rows_when_deleting_the_parent_rewrites_the_child(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    """A trigger on the parent's delete sets the child's nullable key to NULL, which writes the
+    child's row anew; both rows are still found by their keys and nothing is reported missing."""
+    _run(
+        connection,
+        "create table parents (id integer primary key)",
+        "create table children (id integer primary key, parent_id integer references parents (id))",
+        "create function detach() returns trigger language plpgsql as"
+        " $$ begin update children set parent_id = null where parent_id = old.id;"
+        " return old; end $$",
+        "create trigger detach before delete on parents for each row execute function detach()",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.parents", "public.children"])
+    assert _rows(scratch, "select count(*) from children where parent_id is not null") == [(1,)]
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 0
+    assert _count(scratch, "parents") == 0
+    assert _count(scratch, "children") == 0
+
+
+def test_delete_inserted_counts_a_row_a_deferred_trigger_deleted_at_the_commit_as_gone(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    """The row is there when the insert returns it and gone once the fill commits: the product
+    removed it, which is no failure."""
+    _run(
+        connection,
+        "create table items (id integer primary key, name text)",
+        "create function discard() returns trigger language plpgsql as"
+        " $$ begin delete from items where id = new.id; return null; end $$",
+        "create constraint trigger discard after insert on items deferrable initially deferred"
+        " for each row execute function discard()",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.items"])
+    assert _count(scratch, "items") == 0
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 1
+
+
+def test_delete_inserted_raises_rows_moved_for_a_keyless_row_that_was_rewritten(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    """Without a key the row is found at its physical address, which an update changes."""
+    _run(connection, "create table notes (name text)")
+    inserted = _generator().fill(connection, "0001", ["public.notes"])
+    _run(connection, "update notes set name = name || '!'")
+
     with pytest.raises(RowsMoved):
         delete_inserted(connection, inserted)
 
-    assert _count(scratch, "roots") == 1, "the row is not removed on a guess"
+    assert _count(scratch, "notes") == 1, "the row is not removed on a guess"
+
+
+def test_delete_inserted_raises_rows_moved_for_a_keyless_row_that_is_gone(
+    connection: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A row the product deleted cannot be told from one it rewrote."""
+    _run(connection, "create table notes (name text)")
+    inserted = _generator().fill(connection, "0001", ["public.notes"])
+    _run(connection, "delete from notes")
+
+    with pytest.raises(RowsMoved):
+        delete_inserted(connection, inserted)
+
+
+def test_delete_inserted_finds_a_row_of_a_table_with_a_replica_identity_index_by_that_index(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    _run(
+        connection,
+        "create table logs (code text not null, note text)",
+        "create unique index logs_code on logs (code)",
+        "alter table logs replica identity using index logs_code",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.logs"])
+    _run(connection, "update logs set note = note || '!'")
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 0
+    assert _count(scratch, "logs") == 0
+
+
+def test_delete_inserted_removes_the_row_of_a_keyed_partitioned_table_from_its_partition(
+    scratch: DatabaseUrl, connection: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    _run(
+        connection,
+        "create table events (id integer primary key, kind text) partition by hash (id)",
+        "create table events_0 partition of events for values with (modulus 2, remainder 0)",
+        "create table events_1 partition of events for values with (modulus 2, remainder 1)",
+    )
+    inserted = _generator().fill(connection, "0001", ["public.events"])
+    _run(connection, "update events set kind = kind || '!'")
+
+    gone = delete_inserted(connection, inserted)
+
+    assert gone == 0
+    assert _count(scratch, "events") == 0
 
 
 # --- empty_tables ---------------------------------------------------------------------------------

@@ -1113,6 +1113,201 @@ def test_a_revision_that_refuses_twice_counts_two_refusals_not_one(
     assert not any(refusals_counted(line, 1) for line in lines), lines
 
 
+# --- 21: the product's own triggers touch the rows the check put in ------------------------------
+
+ROWS_ARE_THERE = "refuse_if({query!r}, 'rows are still there')\n"
+
+
+def _guarded(*tables: str) -> str:
+    """The start of a downgrade that refuses while any of ``tables`` holds a row."""
+    query = "select " + " or ".join(f"exists (select 1 from {name})" for name in tables)
+    return ROWS_ARE_THERE.format(query=query)
+
+
+COUNTER_CACHE = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table authors (id integer primary key, posts integer)"),
+            sql(
+                "create table posts (id integer primary key,"
+                " author_id integer not null references authors (id))"
+            ),
+            sql(
+                "create function count_post() returns trigger language plpgsql as $$ begin"
+                " update authors set posts = coalesce(posts, 0) + 1 where id = new.author_id;"
+                " return null; end $$"
+            ),
+            sql(
+                "create trigger count_post after insert on posts"
+                " for each row execute function count_post()"
+            ),
+        ]
+    ),
+    downgrade=_guarded("posts", "authors")
+    + "\n".join(
+        [
+            sql("drop trigger count_post on posts"),
+            sql("drop function count_post()"),
+            sql("drop table posts"),
+            sql("drop table authors"),
+        ]
+    ),
+    file="0001_counter_cache.py",
+)
+
+
+def test_a_counter_cache_trigger_that_rewrites_the_checks_row_does_not_fail_the_cleanup(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Inserting the child updates the parent's row, which moves it; its key still finds it, so the
+    refused downgrade is retried on the tables without the check's rows and passes."""
+    project = stairway_suite(with_urls, (COUNTER_CACHE,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("0001")) == 2, "refused once, passed once"
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+DETACHING = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table parents (id integer primary key)"),
+            sql(
+                "create table children (id integer primary key,"
+                " parent_id integer references parents (id))"
+            ),
+            sql(
+                "create function detach() returns trigger language plpgsql as $$ begin"
+                " update children set parent_id = null where parent_id = old.id; return old; end $$"
+            ),
+            sql(
+                "create trigger detach before delete on parents"
+                " for each row execute function detach()"
+            ),
+        ]
+    ),
+    downgrade=_guarded("children", "parents")
+    + "\n".join(
+        [
+            sql("drop trigger detach on parents"),
+            sql("drop function detach()"),
+            sql("drop table children"),
+            sql("drop table parents"),
+        ]
+    ),
+    file="0001_detaching.py",
+)
+
+
+def test_a_delete_trigger_that_rewrites_another_row_the_fill_put_in_does_not_fail_the_cleanup(
+    with_urls: pytest.Pytester,
+) -> None:
+    project = stairway_suite(with_urls, (DETACHING,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("0001")) == 2
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+DISCARDS_AT_COMMIT = Rev(
+    "0001",
+    upgrade="\n".join(
+        [
+            sql("create table items (id integer primary key, name text)"),
+            sql("create table kept (id integer primary key)"),
+            sql(
+                "create function discard() returns trigger language plpgsql as $$ begin"
+                " delete from items where id = new.id; return null; end $$"
+            ),
+            sql(
+                "create constraint trigger discard after insert on items"
+                " deferrable initially deferred for each row execute function discard()"
+            ),
+        ]
+    ),
+    downgrade=_guarded("kept")
+    + "\n".join(
+        [
+            sql("drop trigger discard on items"),
+            sql("drop function discard()"),
+            sql("drop table items"),
+            sql("drop table kept"),
+        ]
+    ),
+    file="0001_discards.py",
+)
+
+
+def test_a_row_a_deferred_trigger_deleted_at_the_commit_is_counted_gone_and_does_not_fail(
+    with_urls: pytest.Pytester,
+) -> None:
+    """``kept`` makes the downgrade refuse; the cleanup then finds the row of ``items`` already
+    gone, and goes on."""
+    project = stairway_suite(with_urls, (DISCARDS_AT_COMMIT,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    assert len(project.downgrades("0001")) == 2
+
+
+def _says_gone(text: str, number: int) -> bool:
+    """The text says ``number`` rows were already gone."""
+    return bool(
+        re.search(rf"\b{number}\b[^\n]{{0,60}}\bgone\b|\bgone\b[^\n]{{0,60}}\b{number}\b", text)
+    )
+
+
+def _stuck(*tables: str) -> Rev:
+    """A revision that creates ``tables`` (``items`` deletes its own row once inserted) and whose
+    downgrade always raises."""
+    statements = {
+        "items": [
+            sql("create table items (id integer primary key)"),
+            sql(
+                "create function discard() returns trigger language plpgsql as $$ begin"
+                " delete from items where id = new.id; return null; end $$"
+            ),
+            sql(
+                "create trigger discard after insert on items"
+                " for each row execute function discard()"
+            ),
+        ],
+        "kept": [sql("create table kept (id integer primary key)")],
+    }
+    return Rev(
+        "stuck",
+        upgrade="\n".join(line for name in tables for line in statements[name]),
+        downgrade="raise RuntimeError('this cannot be undone')",
+        file="0001_stuck.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "tables", [("items",), ("items", "kept")], ids=["all of its rows", "some of its rows"]
+)
+def test_the_failure_after_the_third_attempt_says_how_many_rows_were_already_gone(
+    with_urls: pytest.Pytester, tables: tuple[str, ...]
+) -> None:
+    stairway_suite(with_urls, (_stuck(*tables),))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "stuck", "0001_stuck.py")
+    assert "this cannot be undone" in text
+    assert _says_gone(text, 1), text
+
+
 # --- 22: a downgrade that changes something and then raises ---------------------------------------
 
 LEAKS = (

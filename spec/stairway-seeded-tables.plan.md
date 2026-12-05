@@ -102,18 +102,22 @@ S7. The report prints, after the stairway's other deviations, one line per `(cau
     lines in the same order on every run.
 S8. A table left as it was takes part in downgrade, re-upgrade and the model comparison like any other. Its rows
     count as before: rows a revision seeded into a table it created are that revision's own; every row of a table
-    that existed before the revision counts. For a revision that creates a singleton table (primary key `id`,
-    `CHECK (id = 1)`, a unique index on a constant expression, or an exclusion constraint that admits one row) and seeds its row:
+    that existed before the revision counts. For a revision that creates a singleton table (one that admits a single
+    row: primary key `id` with `CHECK (id = 1)`, a unique index on a constant expression, or an exclusion constraint
+    that admits one row) and seeds its row:
     - a downgrade that drops the table passes, with no lost data and no refusal, and one refused line;
     - a downgrade that refuses while the table holds rows passes after the second cleanup stage, with 2 refusals;
       the first stage has nothing of the singleton to remove, and removes only the rows of other tables of the
       same fill;
     - a later revision that adds a column to the singleton passes, leaving it as it was; a downgrade of that later
       revision that drops the table's data still fails as lost data;
-    - when that later revision's downgrade refuses and the second stage empties the singleton, the refill after
-      the re-upgrade and every later fill leave it empty (S2, emptied by the walk) instead of failing, and the
-      report prints its refused line with the `empty, as the check's own cleanup left it at revision …` state
-      (S7), separate from the refused line of the fills before the emptying.
+    - when that later revision's downgrade refuses and the second stage empties a singleton made by
+      `CHECK (id = 1)`, the refill after the re-upgrade and every later fill leave it empty (S2, emptied by the
+      walk) instead of failing, since the check refuses any generated `id`; the report prints its refused line with
+      the `empty, as the check's own cleanup left it at revision …` state (S7), separate from the refused line of
+      the fills before the emptying. A singleton made by a unique index or an exclusion constraint, once emptied,
+      takes the check's generated row at the refill like any empty table: the row is recorded and removed as usual,
+      and that fill adds no line for it.
 S9. A table V takes no new row in a fill when a row generated for it was refused under S2's first three conditions
     while V holds rows or its oid is in `RowGenerator.emptied`, or when the hook answered `[]` for V. (A refusal on
     V that holds no rows fails `rows` under S3, naming V.) When a chosen table T needs a new row in V — through a
@@ -205,7 +209,7 @@ The blind checklist (20 items) against the criteria:
 | A table that holds rows and whose not-null key needs a new row in a table that takes none is left (S9), though the database refused no row of its own | settled at plan approval; the alternative, failing with advice to answer `[]` for it, would make the product answer `[]` for every child of a singleton | Its line names the table at the end of the chain; hook rows for it still fail |
 | Check constraints are never deferrable in PostgreSQL, so only unique, primary-key and exclusion constraints are set `IMMEDIATE` | PostgreSQL documentation, `SET CONSTRAINTS` | Foreign keys stay deferred |
 | A table the walk's own second cleanup stage emptied counts as holding rows, recognised by oid | the old plan's assumption "After a refusal": later revisions run without the earlier revisions' data; the old plan's D14 judges "created" by identity, not name | The table stays empty for the rest of the walk; its line says the walk emptied it, from `Left.emptied_at` (S7); a table dropped and created anew is judged afresh |
-| Report lines are deviations, aggregated per `(cause, table, detail)` | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table, cause and detail |
+| Report lines are deviations, aggregated per `(cause, table, detail, emptied_at)` | the stairway's existing deviations; a hook answering `[]` for an always-empty table would otherwise print at every revision | At most one line per left table, cause, detail and revision of emptying |
 | No new setting | minimalism; the hook gives per-table control | — |
 
 ## NFRs

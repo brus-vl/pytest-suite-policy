@@ -306,6 +306,13 @@ def forward_only_problem(chain: Chain, listed: Sequence[str]) -> str:
 
 
 @dataclass(frozen=True)
+class _KeyBlock:
+    """A foreign key that kept the rows of the check's last fill from being removed one by one."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
 class _Moment:
     """The schema, the holdings and the contents of the database at one moment."""
 
@@ -443,26 +450,24 @@ class _Walk:
                     )
                 self.refusals += 1
                 if stage == 2:
-                    again = [f"again {how}" for how in tried[1:]]
-                    again[-1] = f"and {again[-1]}"
-                    self._stop(
-                        "downgrade",
-                        f"the downgrade raised {', '.join([tried[0], *again])}:\n" + reply.error,
-                        revision,
-                    )
-                removed = self._remove(revision, inserted) if stage == 0 else None
-                if removed is not None:
-                    tried.append(removed)
-                    stage = 1
-                    continue
-                emptied = self._empty(revision, previous, _renewed(existed, seeded))
+                    self._stop("downgrade", f"{_raised(tried)}:\n" + reply.error, revision)
+                why = ""
                 if stage == 0:
-                    emptied = (
-                        "with the rows of the check's last fill left in place, since a row it "
-                        "did not put in points at them and they can only go with their tables, "
-                        f"and so {emptied}"
-                    )
-                tried.append(emptied)
+                    removed = self._remove(revision, inserted)
+                    if isinstance(removed, str):
+                        tried.append(removed)
+                        stage = 1
+                        continue
+                    why = f"since {removed.reason} kept them from being removed one by one"
+                done = f"{_raised(tried)}, " + (
+                    f"the rows of the check's last fill were left in place, {why}, " if why else ""
+                )
+                emptied = self._empty(revision, previous, _renewed(existed, seeded), done)
+                tried.append(
+                    f"with the rows of the check's last fill left in place, {why}, and so {emptied}"
+                    if why
+                    else emptied
+                )
                 stage = 2
                 continue
             after, remaining = self._read_schema_and_holdings()
@@ -496,10 +501,10 @@ class _Walk:
                 )
             return
 
-    def _remove(self, revision: Revision, inserted: list[Inserted]) -> str | None:
+    def _remove(self, revision: Revision, inserted: list[Inserted]) -> str | _KeyBlock:
         """Remove the rows of the check's last fill; say what the next attempt runs with, or
-        return ``None`` when a row the fill did not put in points at one of them, so the rows can
-        only go with the tables (the second stage)."""
+        return the foreign key that kept them from being removed one by one, so they can only go
+        with their tables (the second stage)."""
         import psycopg
 
         from suite_policy.row_generator import RowsKept, RowsMoved, delete_inserted
@@ -514,8 +519,11 @@ class _Walk:
             problem = f"{error}; the next attempt would be judged on rows that are not there"
         except RowsKept as error:
             problem = f"{error}; the next attempt would be judged on rows the check put in"
-        except psycopg.errors.ForeignKeyViolation:
-            return None
+        except psycopg.errors.ForeignKeyViolation as error:
+            constraint, table = error.diag.constraint_name, error.diag.table_name
+            if constraint and table:
+                return _KeyBlock(f"the foreign key {constraint} of {table}")
+            return _KeyBlock("a foreign key")
         except psycopg.Error as error:
             problem = f"{error}".strip()
         if problem:
@@ -540,9 +548,12 @@ class _Walk:
             f"{tables}, and {gone} already gone (the product's own trigger or key removed them)"
         )
 
-    def _empty(self, revision: Revision, previous: Snapshot, renewed: Sequence[str]) -> str:
+    def _empty(
+        self, revision: Revision, previous: Snapshot, renewed: Sequence[str], done: str
+    ) -> str:
         """Empty the tables the revision created — by name or anew under an old one (``renewed``)
-        — or changed; say what the next attempt runs with."""
+        — or changed; say what the next attempt runs with. ``done`` says what happened before, and
+        opens the failure text."""
         import psycopg
 
         from suite_policy.row_generator import empty_tables
@@ -560,8 +571,8 @@ class _Walk:
         except psycopg.Error as error:
             self._stop(
                 "downgrade",
-                "the downgrade refused twice, and emptying the revision's tables "
-                f"({', '.join(tables) or 'none'}) failed: {error}",
+                f"{done}and emptying the revision's tables ({', '.join(tables) or 'none'}) "
+                f"failed: {error}",
                 revision,
             )
         if not emptied:
@@ -708,6 +719,15 @@ class _Walk:
 
 
 DEFAULT_VERSION_TABLE = "public.alembic_version"
+
+
+def _raised(tried: Sequence[str]) -> str:
+    """``the downgrade raised as it was, again …, and again …``: every attempt that refused, by what
+    it ran with."""
+    again = [f"again {how}" for how in tried[1:]]
+    if again:
+        again[-1] = f"and {again[-1]}"
+    return "the downgrade raised " + ", ".join([tried[0], *again])
 
 
 def _renewed(existed: Holdings, upgraded: Holdings) -> list[str]:

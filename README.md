@@ -317,8 +317,8 @@ For each revision, with `P` the schema before it:
    not. A downgrade that raises,
    having changed neither the schema nor any row, is a **refusal**: the check removes the rows of its last fill —
    found by the table's primary key, so the product's own triggers may have rewritten them; rows they already
-   removed are counted as gone; when a row the check did not put in, such as an audit row a trigger added,
-   points at them, they are left for the next stage — and tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
+   removed are counted as gone; when a foreign key keeps them from being removed one by one (an audit row a
+   trigger added that points at them, say), they are left for the next stage — and tries again, then empties the revision's tables and the tables whose keys point at them, and tries once more.
    One that raises after changing something, or still raises on emptied tables, fails. A revision with no
    module-level `downgrade` function fails here before any attempt.
 4. **`re-upgrade`** — the revision is upgraded to again, and the schema must equal the first upgrade's: a default

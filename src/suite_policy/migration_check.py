@@ -732,22 +732,28 @@ DEFAULT_VERSION_TABLE = "public.alembic_version"
 
 def left_deviations(left: Sequence[Left]) -> list[str]:
     """The report lines for the tables fills left as they were: one per ``(cause, table, detail,
-    emptied_at)``, listing the revisions, in the order each first appeared."""
-    grouped: dict[tuple[str, str, str, str | None], list[str]] = {}
+    emptied_at, target_emptied_at)``, listing the revisions, in the order each first
+    appeared."""
+    grouped: dict[tuple[str, str, str, str | None, str | None], list[str]] = {}
     for entry in left:
         revisions = grouped.setdefault(
-            (entry.cause, entry.table, entry.detail, entry.emptied_at), []
+            (entry.cause, entry.table, entry.detail, entry.emptied_at, entry.target_emptied_at), []
         )
         if entry.revision not in revisions:
             revisions.append(entry.revision)
     return [
-        _left_line(cause, table, detail, emptied_at, revisions)
-        for (cause, table, detail, emptied_at), revisions in grouped.items()
+        _left_line(cause, table, detail, emptied_at, target_emptied_at, revisions)
+        for (cause, table, detail, emptied_at, target_emptied_at), revisions in grouped.items()
     ]
 
 
 def _left_line(
-    cause: str, table: str, detail: str, emptied_at: str | None, revisions: Sequence[str]
+    cause: str,
+    table: str,
+    detail: str,
+    emptied_at: str | None,
+    target_emptied_at: str | None,
+    revisions: Sequence[str],
 ) -> str:
     from suite_policy.row_generator import HOOK
 
@@ -766,6 +772,11 @@ def _left_line(
         return (
             f"DEVIATION: stairway: {table} was left {state} at {at}, since its keys need a new "
             f"row in {detail}, which {detail} does not take"
+            + (
+                ""
+                if target_emptied_at is None
+                else f", as the check's own cleanup emptied it at revision {target_emptied_at}"
+            )
         )
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at}, since the database refused the "

@@ -87,15 +87,27 @@ class Left:
     emptied_at: str | None = None
     """The revision whose cleanup emptied the table, when it held no rows and counted as holding
     them only because the walk had emptied it; ``None`` otherwise, and always for ``hook``."""
+    target_emptied_at: str | None = None
+    """For ``key``: the revision whose cleanup emptied the table at the end of the chain, when
+    that table counted as holding rows only because the walk had emptied it; ``None``
+    otherwise."""
 
 
 class _NoNewRow(Exception):
     """A table filled for another table's key takes no new row (S9)."""
 
-    def __init__(self, table: str) -> None:
+    def __init__(
+        self, table: str, why: str, holds_rows: bool, emptied_at: str | None = None
+    ) -> None:
         super().__init__(table)
         self.table = table
         """The table at the end of the key chain that takes no new row."""
+        self.why = why
+        """What happened there, as the failure text says it."""
+        self.holds_rows = holds_rows
+        """Whether that table held rows another table's key could point at."""
+        self.emptied_at = emptied_at
+        """The revision whose cleanup emptied that table, when only that made it take no row."""
         self.generated = False
         """Whether the chosen table that needed it was generating its rows."""
 
@@ -197,11 +209,12 @@ class RowGenerator:
         self.emptied: dict[int, str] = {}
         """The oid of each table the walk's own cleanup emptied (with every table under it and the
         partition root of an emptied partition), with the revision whose cleanup first emptied it;
-        a refused row there leaves the table as it is."""
+        a refused row there leaves the table as it is. A fill that puts a row into the table takes
+        it out again."""
         self._version_table = version_table
         self._counter = itertools.count(1)
-        self._answers: dict[str, tuple[list[Mapping[str, object]], bool]] = {}
-        """The hook's first answer for each table in the current fill."""
+        self._declined: set[str] = set()
+        """The tables the hook answered an empty list for in the current fill."""
 
     def tables_to_fill(
         self,
@@ -239,7 +252,7 @@ class RowGenerator:
         inserted: list[Inserted] = []
         left: list[Left] = []
         writing = [tables[0] if tables else ""]
-        self._answers = {}
+        self._declined = set()
         try:
             with connection.transaction():
                 connection.execute("set constraints all deferred")
@@ -266,15 +279,29 @@ class RowGenerator:
         try:
             outcome = self._fill_table(connection, revision, table, (), writing, inserted, holding)
         except _NoNewRow as missing:
-            if not (missing.generated and holding.counts):
+            if not (missing.generated and (holding.counts or missing.emptied_at is not None)):
+                advice = (
+                    f"give rows for {table} from the hook {HOOK} that point at rows "
+                    f"{missing.table} already holds, or answer [] for {table}"
+                    if missing.holds_rows
+                    else f"{missing.table} holds no rows to point at, so answer [] for {table} "
+                    f"from the hook {HOOK}"
+                )
                 raise CannotFill(
                     table,
-                    f"its keys need a new row in {missing.table}, which takes no new row: the "
-                    f"check's row there was refused or the hook {HOOK} gave no rows for it; give "
-                    f"rows for {table} from the hook that point at rows {missing.table} already "
-                    "holds",
+                    f"its keys need a new row in {missing.table}, which takes no new row: "
+                    f"{missing.why}; {advice}",
                 ) from None
-            left.append(Left(revision, table, "key", missing.table, holding.emptied_at))
+            left.append(
+                Left(
+                    revision,
+                    table,
+                    "key",
+                    missing.table,
+                    holding.emptied_at,
+                    missing.emptied_at,
+                )
+            )
             return
         if outcome == "hook":
             left.append(Left(revision, table, "hook", ""))
@@ -283,12 +310,15 @@ class RowGenerator:
 
     def _ask(self, revision: str, table: str) -> tuple[list[Mapping[str, object]], bool]:
         """The hook's rows for ``table`` and whether they are generated (the hook answered
-        ``None``); an empty list means "leave the table". The hook is asked once per table per
-        fill: a table needed again for another table's key gets the first answer."""
-        if table not in self._answers:
-            self._answers[table] = self._ask_hook(revision, table)
-        rows, generated = self._answers[table]
-        return list(rows), generated
+        ``None``); an empty list means "leave the table". An empty list holds for the rest of the
+        fill: a table needed again for another table's key is not asked again. Any other answer
+        is asked for afresh, with a new serial, each time the table is needed."""
+        if table in self._declined:
+            return [], False
+        rows, generated = self._ask_hook(revision, table)
+        if not rows:
+            self._declined.add(table)
+        return rows, generated
 
     def _ask_hook(self, revision: str, table: str) -> tuple[list[Mapping[str, object]], bool]:
         serial = next(self._counter)
@@ -340,7 +370,9 @@ class RowGenerator:
         rows, generated = self._ask(revision, table)
         if not rows:
             if making:
-                raise _NoNewRow(table)
+                raise _NoNewRow(
+                    table, f"the hook {HOOK} gave no rows for it", not _empty(connection, table)
+                )
             return "hook"
         if holding is None:
             holding = _Holding.read(connection, table, self.emptied)
@@ -364,11 +396,17 @@ class RowGenerator:
             if not (generated and holding.counts and refused):
                 raise
             if making:
-                raise _NoNewRow(table) from None
+                raise _NoNewRow(
+                    table,
+                    f"the database refused the check's row there on {refused}",
+                    not _empty(connection, table),
+                    holding.emptied_at,
+                ) from None
             return refused
         except BaseException:
             del inserted[mark:]
             raise
+        self.emptied.pop(_oid(connection, table), None)
         return ""
 
     def _insert_rows(
@@ -517,6 +555,7 @@ def empty_tables(connection: Connection, tables: Sequence[str]) -> list[str]:
     """Remove every row of ``tables`` and of the tables whose foreign keys point at them; return
     every table emptied."""
     pointing = _pointing_at(connection)
+    children = _inheriting(connection)
     emptied: list[str] = []
     waiting = list(tables)
     while waiting:
@@ -524,11 +563,41 @@ def empty_tables(connection: Connection, tables: Sequence[str]) -> list[str]:
         if table in emptied:
             continue
         emptied.append(table)
-        waiting.extend(sorted(pointing.get(table, ())))
+        for reached in _with_children(table, children):
+            waiting.extend(sorted(pointing.get(reached, ())))
     if emptied:
         with connection.transaction():
             connection.execute(f"truncate {', '.join(_quoted(table) for table in emptied)} cascade")
     return emptied
+
+
+def _inheriting(connection: Connection) -> dict[str, list[str]]:
+    """Each table with tables inheriting from it (not partitions), mapped to those tables."""
+    rows = connection.execute(_INHERITING).fetchall()
+    found: dict[str, list[str]] = {}
+    for parent, child in rows:
+        found.setdefault(str(parent), []).append(str(child))
+    return found
+
+
+def _with_children(table: str, children: Mapping[str, list[str]]) -> list[str]:
+    """``table`` and every table inheriting from it, at any level, which emptying it empties."""
+    reached = [table]
+    for current in reached:
+        reached.extend(child for child in children.get(current, ()) if child not in reached)
+    return reached
+
+
+_INHERITING = """
+    select pn.nspname || '.' || p.relname, cn.nspname || '.' || c.relname
+    from pg_inherits i
+    join pg_class p on p.oid = i.inhparent
+    join pg_namespace pn on pn.oid = p.relnamespace
+    join pg_class c on c.oid = i.inhrelid
+    join pg_namespace cn on cn.oid = c.relnamespace
+    where not c.relispartition
+    order by 1, 2
+"""
 
 
 def emptied_oids(connection: Connection, tables: Sequence[str]) -> list[int]:
@@ -781,11 +850,11 @@ _OWN_REFUSAL = f"""
     select exists (
         select 1 from pg_constraint k
         where k.conname = %s and k.contype in ('u', 'p', 'c', 'x') and k.conrelid in ({_TREE})
-            and (%s::regclass is null or k.conrelid = %s::regclass)
+            and k.conrelid = %s::regclass
     ) or exists (
         select 1 from pg_index x join pg_class i on i.oid = x.indexrelid
         where x.indisunique and i.relname = %s and x.indrelid in ({_TREE})
-            and (%s::regclass is null or x.indrelid = %s::regclass)
+            and x.indrelid = %s::regclass
     )
 """
 
@@ -799,10 +868,12 @@ def _refused_on(connection: Connection, table: str, error: psycopg.Error) -> str
     if error.sqlstate not in _REFUSALS or not constraint:
         return ""
     relation = _table_named(error)
-    where = _quoted(relation) if relation else None
+    if not relation:
+        return ""
+    where = _quoted(relation)
     tree = (_quoted(table), _quoted(table))
     found = connection.execute(
-        _OWN_REFUSAL, (constraint, *tree, where, where, constraint, *tree, where, where)
+        _OWN_REFUSAL, (constraint, *tree, where, constraint, *tree, where)
     ).fetchone()
     return constraint if found and found[0] else ""
 

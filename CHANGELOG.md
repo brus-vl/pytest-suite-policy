@@ -9,7 +9,7 @@
   check's own cleanup emptied counts as holding rows. Each table is filled inside a savepoint of its own, with its
   deferrable keys checked before the savepoint is released.
 - A table whose keys need a new row in a seeded table the check's own cleanup emptied is left too; its line says
-  it is no longer checked for lost data, and README limits say that no hook answer avoids this yet.
+  it is not checked for lost data at those revisions, and README limits say when a hook row avoids this.
 - An empty list from the hook `pytest_suite_migration_rows` is no longer an error: it leaves the table as it is,
   and the report names it.
 

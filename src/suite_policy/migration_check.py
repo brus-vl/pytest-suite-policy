@@ -776,15 +776,16 @@ def _left_line(
                 ""
                 if target_emptied_at is None
                 else f", as the check's own cleanup emptied it at revision {target_emptied_at}, so "
-                f"{table} is not checked for lost data from here on"
+                f"{table} is not checked for lost data at those revisions"
             )
         )
     ask = (
         f"if it can take no more rows, answer [] for it from the hook {HOOK}, otherwise give a row "
         "it accepts"
         if emptied_at is None
-        else "it holds no rows only because of the check's own cleanup, so nothing is asked of the "
-        "product"
+        else "it holds no rows only because of the check's own cleanup: a row it accepts next "
+        f"to the rows it held, from the hook {HOOK}, keeps the tables keyed to it checked, and "
+        "a table that admits a single row has no such row"
     )
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at}, since the database refused the "

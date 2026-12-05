@@ -527,12 +527,14 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
   the rights of the table's owner, which the check does not take.
 - A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
-- Once a refused downgrade makes the check empty a seeded table that refuses every generated row (a singleton,
-  say), that table stays empty for the rest of the walk, and the tables created later with a key that may not be
-  null pointing at it are left unfilled: their later downgrades are not checked for lost data, and the report
-  says so on their line. No answer of `pytest_suite_migration_rows` avoids it in this release: a row for the
-  emptied table collides with its seed at the fills before the cleanup, and an empty list makes those later
-  tables fail instead. The emptied table's own line asks nothing of the product.
+- Once a refused downgrade makes the check empty a seeded table that refuses every generated row, that table stays
+  empty until a later revision puts rows into it, and the tables whose key that may not be null points at it are
+  left unfilled: the downgrades at those revisions are not checked for lost data in that table or in them, and the
+  report says so on their lines. For a table that admits more rows than its seeds (a lookup whose check refuses the
+  generated code, say), a row it accepts from `pytest_suite_migration_rows`, next to its seeds, avoids this: the
+  refill puts that row back, and the tables keyed to it get rows again. For a table that admits a single row (a
+  singleton), no answer avoids it in this release: a row collides with its seed at the fills before the cleanup, and
+  an empty list makes the tables keyed to it fail instead. The emptied table's own line says the same.
 - A table a revision creates empty and only a later revision seeds (a singleton, say) refuses the check's row while
   it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
   `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.

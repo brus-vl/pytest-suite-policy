@@ -159,9 +159,9 @@ class RowGenerator:
         self.left: list[Left] = []
         """Every table a completed fill left as it was, at most once per table per fill."""
         self.emptied: dict[int, str] = {}
-        """The oid of each table the walk's own cleanup emptied (and of the partition root of an
-        emptied partition), with the revision whose cleanup first emptied it; a refused row there
-        leaves the table as it is."""
+        """The oid of each table the walk's own cleanup emptied (with every table under it and the
+        partition root of an emptied partition), with the revision whose cleanup first emptied it;
+        a refused row there leaves the table as it is."""
         self._version_table = version_table
         self._counter = itertools.count(1)
 

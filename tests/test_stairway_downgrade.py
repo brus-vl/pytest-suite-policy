@@ -1420,6 +1420,128 @@ def test_a_rule_that_deletes_from_another_table_instead_fails_the_cleanup_naming
     assert re.search(r"\bpublic\.accounts\b", text), text
 
 
+# --- 21: a row the product's trigger added points at the fill's rows ------------------------------
+
+
+def _logging(*, cascade: bool, downgrade: str, down_header: str = "") -> Rev:
+    """``posts`` and a ``history`` table pointing at it, and a trigger of the product that adds a
+    ``history`` row for every post: a row the check did not put in. ``cascade`` says whether the
+    key lets a delete of a post take that row along; ``downgrade`` is the downgrade's start."""
+    on_delete = " on delete cascade" if cascade else ""
+    return Rev(
+        "0001",
+        upgrade="\n".join(
+            [
+                sql("create table posts (id integer primary key)"),
+                sql(
+                    "create table history (id serial primary key,"
+                    f" post_id integer not null references posts (id){on_delete})"
+                ),
+                sql(
+                    "create function log_post() returns trigger language plpgsql as $$ begin"
+                    " insert into history (post_id) values (new.id); return null; end $$"
+                ),
+                sql(
+                    "create trigger log_post after insert on posts"
+                    " for each row execute function log_post()"
+                ),
+            ]
+        ),
+        downgrade=downgrade
+        + "\n".join(
+            [
+                sql("drop trigger log_post on posts"),
+                sql("drop function log_post()"),
+                sql("drop table history"),
+                sql("drop table posts"),
+            ]
+        ),
+        header=down_header,
+        file="0001_logging.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "cascade", [False, True], ids=["a key that does not cascade", "a key that cascades"]
+)
+def test_a_row_a_trigger_added_that_points_at_the_fills_row_does_not_fail_the_cleanup(
+    with_urls: pytest.Pytester, cascade: bool
+) -> None:
+    """With a plain key the delete of the post is refused by the history row the check did not
+    put in; the walk empties the tables instead, and with a cascading key the delete just works."""
+    chain = _logging(cascade=cascade, downgrade=_guarded("posts"))
+    stairway_suite(with_urls, (chain,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+
+
+def test_the_failure_of_a_downgrade_that_always_refuses_says_why_the_rows_were_left_in_place(
+    with_urls: pytest.Pytester,
+) -> None:
+    chain = _logging(cascade=False, downgrade="raise RuntimeError('this cannot be undone')\n")
+    stairway_suite(with_urls, (chain,))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "downgrade", "0001", "0001_logging.py")
+    assert "this cannot be undone" in text
+    assert re.search(r"(?i)left in place", text), "the fill's rows were not removed"
+    assert re.search(r"(?i)\bpoints? at\b", text), "because a row the check did not put in does"
+    assert re.search(r"(?i)empt\w*[^\n]*public\.posts", text), "and the tables emptied"
+    assert "public.history" in text
+
+
+HISTORY_EARLIER = (
+    _logging(cascade=False, downgrade="", down_header=KEPT),
+    Rev(
+        "adds_note",
+        ("0001",),
+        upgrade=sql("alter table posts add column note text"),
+        downgrade=_guarded("posts") + sql("alter table posts drop column note"),
+        file="0002_note.py",
+    ),
+)
+
+
+def test_a_history_table_of_an_earlier_revision_is_emptied_with_the_refusing_revisions_table(
+    with_urls: pytest.Pytester,
+) -> None:
+    """Only ``posts`` belongs to the second revision. ``history`` points at it, so the second
+    stage empties it too, and the walk goes on, with both filled again for the next revision."""
+    chain = (*HISTORY_EARLIER, probe_rev("0003", ("adds_note",), "history", "posts"))
+    project = stairway_suite(with_urls, chain)
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(passed=1)
+    lines = report_lines(result)
+    assert any(refusals_counted(line, 1) for line in lines), lines
+    assert all(rows for rows in project.rows("posts", "0003")), "filled again"
+    assert all(rows for rows in project.rows("history", "0003")), "filled again"
+
+
+def test_a_later_failure_names_the_history_table_the_walk_emptied_with_the_posts(
+    with_urls: pytest.Pytester,
+) -> None:
+    explodes = Rev("explodes", ("adds_note",), upgrade=sql("select 1/0"), file="0003_explodes.py")
+    stairway_suite(with_urls, (*HISTORY_EARLIER, explodes))
+
+    result = run_stairway(with_urls)
+
+    result.assert_outcomes(failed=1)
+    text = failures(result)
+    assert_failed_at(text, "upgrade", "explodes", "0003_explodes.py")
+    assert "adds_note" in text, "the revision at which the walk emptied tables"
+    assert "public.posts" in text
+    assert "public.history" in text
+
+
 # --- 22: a downgrade that changes something and then raises ---------------------------------------
 
 LEAKS = (

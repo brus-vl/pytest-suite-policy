@@ -31,8 +31,9 @@ Stubs (bodies to come):
   - `RowGenerator.left` — `list[Left]`, appended by every fill that completes, at most one entry per table per
     fill, in the order the tables were chosen.
   - `RowGenerator.emptied` — `dict[int, str]`: the oid of each table the walk's own cleanup emptied (second stage),
-    mapped to the revision whose cleanup first emptied it; a partition emptied is recorded under the oid of its
-    partition root as well. S2 treats these tables as holding rows. Keyed by oid, so a table created anew under the
+    mapped to the revision whose cleanup first emptied it. The walk records every table the second stage's
+    `TRUNCATE … CASCADE` emptied: each table `empty_tables` returns, every table under it (partitions at every
+    level and inheriting children, read from `pg_inherits`), and the partition root of each partition among them. S2 treats these tables as holding rows. Keyed by oid, so a table created anew under the
     same name is not in it. The walk adds to it; the generator only reads it.
   - `_own_deferrable_keys(connection, table) -> list[str]` — the schema-qualified, quoted names of the deferrable
     unique, primary-key and exclusion constraints of `table` and of all its partitions, at every level.
@@ -130,7 +131,10 @@ S9. A table V takes no new row in a fill when a row generated for it was refused
     - otherwise `rows` fails naming T and saying that V takes no new row; this includes hook rows for T whose key
       still needs that row, as S2 says of hook rows.
     Tables between T and V get no `Left` for that attempt; V gets a `Left` only from its own attempt as a chosen
-    table. A referencing table whose key can use an existing referenced row takes it.
+    table. A referencing table whose key can use an existing referenced row takes it. A table's foreign keys are
+    followed in the order of their constraint names, at every level of the chain; the first one that needs a new
+    row in a table that takes none ends T's attempt, and its V is the `detail`, so a table with keys to two such
+    tables always names the same one.
 S10. Values the check cannot make acceptable, on a table that holds rows: a unique column of a type without room
      (boolean, enum, smallint that wraps, short text, times) whose generated value collides with the check's own
      earlier row or the revision's seeds, and a check constraint of the table that the generated value does not meet
@@ -216,8 +220,10 @@ The blind checklist (20 items) against the criteria:
 
 ## NFRs
 
-- Time: per chosen table, one savepoint, one catalogue read for its deferrable keys, two `SET CONSTRAINTS`, and on a
-  refusal one catalogue read for the constraint. This is small against a revision's upgrade and downgrade; the
+- Time: per chosen table, at most one savepoint, one catalogue read for its deferrable keys, two `SET CONSTRAINTS`
+  and, on a refusal, one catalogue read for the constraint — plus the same for each referenced table filled for
+  its keys. These are upper bounds; a refusal at the insert or an empty hook answer does less. They are not counted
+  by a test: the gate is the stairway's existing time budget. This is small against a revision's upgrade and downgrade; the
   stairway's budget (criteria 32/33 of the old plan) is unchanged, and the existing budget tests stay green.
 - Compatibility: a patch release. Chains that failed `rows` at 0.8.0 for a table that holds rows and refuses a
   generated row now pass with a deviation; an empty list from the hook is no longer an error. No passing chain

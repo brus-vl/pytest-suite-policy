@@ -488,7 +488,7 @@ class _Walk:
         """Remove the rows of the check's last fill; say what the next attempt runs with."""
         import psycopg
 
-        from suite_policy.row_generator import RowsMoved, delete_inserted
+        from suite_policy.row_generator import RowsKept, RowsMoved, delete_inserted
 
         tables = ", ".join(entry.table for entry in inserted) or "no table"
         problem = ""
@@ -498,6 +498,8 @@ class _Walk:
                 gone = delete_inserted(connection, inserted)
         except RowsMoved as error:
             problem = f"{error}; the next attempt would be judged on rows that are not there"
+        except RowsKept as error:
+            problem = f"{error}; the next attempt would be judged on rows the check put in"
         except psycopg.Error as error:
             problem = f"{error}".strip()
         if problem:

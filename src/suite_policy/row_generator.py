@@ -61,6 +61,10 @@ class RowsMoved(RuntimeError):
     """A row one fill put into a table without a key was no longer where the fill left it."""
 
 
+class RowsKept(RuntimeError):
+    """A delete of a row one fill put in removed nothing, yet the row is still there."""
+
+
 @dataclass(frozen=True)
 class Inserted:
     """The rows one fill put into one table.
@@ -314,7 +318,8 @@ def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> int
     return how many of them were already gone.
 
     A row is found by its key. A keyed row no longer found was removed by the product's own trigger
-    or key and is counted as gone. A row of a table without a key is found by its ``ctid``; when it
+    or key and is counted as gone; one a trigger or rule kept from being deleted raises
+    ``RowsKept``. A row of a table without a key is found by its ``ctid``; when it
     is no longer there, a row the product deleted cannot be told from one it rewrote, so
     ``RowsMoved`` is raised rather than removing anything on a guess.
     """
@@ -331,8 +336,17 @@ def delete_inserted(connection: Connection, inserted: Sequence[Inserted]) -> int
                     deleted = connection.execute(
                         f"delete from {scope}{_quoted(entry.table)} where {matched}", values
                     ).rowcount
-                    if deleted == 0:
-                        gone += 1
+                    if deleted:
+                        continue
+                    kept = connection.execute(
+                        f"select 1 from {scope}{_quoted(entry.table)} where {matched}", values
+                    ).fetchone()
+                    if kept is not None:
+                        raise RowsKept(
+                            f"{entry.table}: the delete of a row the fill put in removed nothing "
+                            "though the row is still there: a trigger or rule on the table kept it"
+                        )
+                    gone += 1
                 continue
             for relation, ctid in reversed(entry.rows):
                 deleted = connection.execute(

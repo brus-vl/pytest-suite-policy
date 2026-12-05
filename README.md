@@ -530,7 +530,9 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
 - Once a refused downgrade makes the check empty a seeded table that refuses every generated row (a singleton,
   say), that table stays empty for the rest of the walk, and the tables created later with a key that may not be
   null pointing at it are left unfilled: their later downgrades are not checked for lost data, and the report
-  says so on their line. A hook row the emptied table accepts (`pytest_suite_migration_rows`) avoids it.
+  says so on their line. No answer of `pytest_suite_migration_rows` avoids it in this release: a row for the
+  emptied table collides with its seed at the fills before the cleanup, and an empty list makes those later
+  tables fail instead. The emptied table's own line asks nothing of the product.
 - A table a revision creates empty and only a later revision seeds (a singleton, say) refuses the check's row while
   it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
   `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.

@@ -779,10 +779,16 @@ def _left_line(
                 f"{table} is not checked for lost data from here on"
             )
         )
+    ask = (
+        f"if it can take no more rows, answer [] for it from the hook {HOOK}, otherwise give a row "
+        "it accepts"
+        if emptied_at is None
+        else "it holds no rows only because of the check's own cleanup, so nothing is asked of the "
+        "product"
+    )
     return (
         f"DEVIATION: stairway: {table} was left {state} at {at}, since the database refused the "
-        f"check's row on {detail}; if it can take no more rows, answer [] for it from the hook "
-        f"{HOOK}, otherwise give a row it accepts"
+        f"check's row on {detail}; {ask}"
     )
 
 

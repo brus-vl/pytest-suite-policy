@@ -94,8 +94,10 @@ S7. The report prints, after the stairway's other deviations, one line per `(cau
     listing the revisions in order. `<state>` is `as it was` when `emptied_at` is `None`, and `empty, as the
     check's own cleanup left it at revision <emptied-at>` otherwise:
     - refused: `DEVIATION: stairway: <table> was left <state> at revision <rev>[, <rev>…], since the database
-      refused the check's row on <constraint>; if it can take no more rows, answer [] for it from the hook
-      pytest_suite_migration_rows, otherwise give a row it accepts`;
+      refused the check's row on <constraint>; <ask>`, where `<ask>` is `if it can take no more rows, answer []
+      for it from the hook pytest_suite_migration_rows, otherwise give a row it accepts` when `emptied_at` is
+      `None`, and `it holds no rows only because of the check's own cleanup, so nothing is asked of the product`
+      otherwise;
     - key: `DEVIATION: stairway: <table> was left <state> at revision <rev>[, …], since its keys need a new row in
       <target>, which <target> does not take[, as the check's own cleanup emptied it at revision <X>, so <table>
       is not checked for lost data from here on]`, where
@@ -252,7 +254,8 @@ What the feature must do (20 items), against the criteria:
 | 2 | When a table stops counting as emptied by the walk | A fill that puts a row into it takes its oid out of `RowGenerator.emptied` | Otherwise a later revision that empties it on its own is excused by an unrelated earlier cleanup, and its line says something false | Keep the mark for the rest of the walk | the `emptied.pop` in `_fill_table` | technical | — |
 | 3 | A table created after the walk emptied the singleton its not-null key points at | It is left with a key line naming the emptying (S9), since in the product the singleton's seed is there; a chain that leaves the singleton empty itself still fails | The failure came only from the check's own cleanup; the operator set the boundary | Fail with advice to answer `[]` for it | the `missing.emptied_at` condition in `_fill_chosen` | business | — |
 | 4 | Advice in the S9 failure | Says which happened (the refused constraint, or the hook's empty list), and advises rows pointing at existing rows only when the table at the end of the chain holds some, else `[]` | The advice must be one the product can follow | One fixed sentence | `_fill_chosen` | technical | — |
-| 5 | The cost of row 3: tables keyed to a seeded table the walk emptied are not checked for lost data at later revisions | The key line says so, and README limits name the case with the remedy (a hook row the table accepts); putting the emptied seeds back is a separate task | A patch release should not grow a new cleanup behaviour; the loss must be visible in the report and the docs | Put back the rows the second stage emptied in tables the revision did not create | the key-line clause in `_left_line`; the README bullet | business | — |
+| 5 | The cost of row 3: tables keyed to a seeded table the walk emptied are not checked for lost data at later revisions | The key line says so, and README limits name the case and say that no hook answer avoids it in this release (a hook row for the emptied table collides with its seed at the fills before the cleanup); putting the emptied seeds back is a separate task | A patch release should not grow a new cleanup behaviour; the loss must be visible in the report and the docs | Put back the rows the second stage emptied in tables the revision did not create | the key-line clause in `_left_line`; the README bullet | business | — |
+| 6 | What the refused line asks of the product when the table is empty only because the walk emptied it | Nothing: the line states that the check's own cleanup removed what it held | Both pieces of the usual advice break a chain that passes: a hook row collides with the seed at the earlier fills, and `[]` makes every later child fail under row 3's exception, which covers only a table whose generated row was refused | The same advice in both states; or treating a walk-emptied table the hook declined like a refused one in S9 | the `ask` text in `_left_line` | business | — |
 
 ## Out of scope
 

@@ -116,8 +116,10 @@ S8. A table left as it was takes part in downgrade, re-upgrade and the model com
       walk) instead of failing, since the check refuses any generated `id`; the report prints its refused line with
       the `empty, as the check's own cleanup left it at revision …` state (S7), separate from the refused line of
       the fills before the emptying. A singleton made by a unique index or an exclusion constraint, once emptied,
-      takes the check's generated row at the refill like any empty table: the row is recorded and removed as usual,
-      and that fill adds no line for it.
+      takes the check's generated row at the refill like any empty table, and that fill adds no line for it. The
+      refill's rows stay for the rest of the walk, as they do in every table, so later fills judge the singleton
+      by S2 as a table that holds rows: a later revision that changes it leaves it with a refused line in the
+      `as it was` state.
 S9. A table V takes no new row in a fill when a row generated for it was refused under S2's first three conditions
     while V holds rows or its oid is in `RowGenerator.emptied`, or when the hook answered `[]` for V. (A refusal on
     V that holds no rows fails `rows` under S3, naming V.) When a chosen table T needs a new row in V — through a

@@ -39,7 +39,7 @@ Stubs (bodies to come):
     `TRUNCATE … CASCADE` emptied: each table `empty_tables` returns, every table under it (partitions at every
     level and inheriting children, read from `pg_inherits`), and the partition root of each partition among them.
     S2 treats these tables as holding rows. Keyed by oid, so a table created anew under the same name is not in it.
-    The walk adds to it; the generator only reads it.
+    The walk adds to it; the generator removes an oid when a fill puts a row into that table (Decided 2).
   - `_own_deferrable_keys(connection, table) -> list[str]` — the schema-qualified, quoted names of the deferrable
     unique, primary-key and exclusion constraints of `table` and of all its partitions, at every level.
 - `src/suite_policy/migration_check.py`

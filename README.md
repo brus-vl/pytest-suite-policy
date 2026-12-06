@@ -301,9 +301,11 @@ For each revision, with `P` the schema before it:
    their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
    so a unique column of such a type gets its values from the hook. Each table is filled inside a savepoint of its
    own. A table that already holds rows — a singleton a revision seeds, say — or that the check's own cleanup
-   emptied, whose generated row the database refuses on the table's own unique, primary-key, check or exclusion
-   constraint or unique index, is left as it was; so is such a table whose keys that may not be null need a new row
-   in a table that takes none. The report names each table left, with the constraint, as a deviation. Any other
+   emptied and no fill has given a row since, whose generated row the database refuses on the table's own unique,
+   primary-key, check or exclusion constraint or unique index, is left as it was. So is a table with generated rows
+   whose keys that may not be null need a new row in a table that takes none, when it holds rows in the same sense,
+   or when the table it needs takes none only because the check's own cleanup emptied it (see the limits). The
+   report names each table left, with the constraint, as a deviation. Any other
    refusal fails here, naming the table and the database's error; a cycle of keys that may not be null names the
    tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
    elsewhere — fails here too, since the check could not find the row again.

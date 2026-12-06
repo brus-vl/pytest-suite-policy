@@ -47,7 +47,7 @@ from suite_policy.settings import Settings
 if TYPE_CHECKING:
     import psycopg
 
-    from suite_policy.row_generator import Inserted, RowGenerator
+    from suite_policy.row_generator import Inserted, Left, RowGenerator
     from suite_policy.schema_snapshot import Connection, Contents, Holdings, Snapshot
 
 DEVIATION_PROPERTY = "suite_migration_deviation"
@@ -272,7 +272,8 @@ class Stairway(_CheckItem):
             except hang.TestHung as error:
                 failure = walk.interrupted(str(error))
         finally:
-            self.user_properties.append((DEVIATION_PROPERTY, list(walk.deviations)))
+            left = left_deviations(walk.generator.left) if walk.generator is not None else []
+            self.user_properties.append((DEVIATION_PROPERTY, [*walk.deviations, *left]))
             self.user_properties.append((SUMMARY_PROPERTY, [walk.summary()]))
         if failure is not None:
             self.fail(failure)
@@ -561,7 +562,7 @@ class _Walk:
         opens the failure text."""
         import psycopg
 
-        from suite_policy.row_generator import empty_tables
+        from suite_policy.row_generator import emptied_oids, empty_tables
         from suite_policy.schema_snapshot import changed_tables
 
         current = self._read_schema()
@@ -573,6 +574,9 @@ class _Walk:
         try:
             with self._connect() as connection:
                 emptied = empty_tables(connection, tables)
+                if self.generator is not None:
+                    for oid in emptied_oids(connection, emptied):
+                        self.generator.emptied.setdefault(oid, revision.id)
         except psycopg.Error as error:
             self._stop(
                 "downgrade",
@@ -724,6 +728,69 @@ class _Walk:
 
 
 DEFAULT_VERSION_TABLE = "public.alembic_version"
+
+
+def left_deviations(left: Sequence[Left]) -> list[str]:
+    """The report lines for the tables fills left as they were: one per ``(cause, table, detail,
+    emptied_at, target_emptied_at)``, listing the revisions, in the order each first
+    appeared."""
+    grouped: dict[tuple[str, str, str, str | None, str | None], list[str]] = {}
+    for entry in left:
+        revisions = grouped.setdefault(
+            (entry.cause, entry.table, entry.detail, entry.emptied_at, entry.target_emptied_at), []
+        )
+        if entry.revision not in revisions:
+            revisions.append(entry.revision)
+    return [
+        _left_line(cause, table, detail, emptied_at, target_emptied_at, revisions)
+        for (cause, table, detail, emptied_at, target_emptied_at), revisions in grouped.items()
+    ]
+
+
+def _left_line(
+    cause: str,
+    table: str,
+    detail: str,
+    emptied_at: str | None,
+    target_emptied_at: str | None,
+    revisions: Sequence[str],
+) -> str:
+    from suite_policy.row_generator import HOOK
+
+    at = ("revision " if len(revisions) == 1 else "revisions ") + ", ".join(revisions)
+    if cause == "hook":
+        return (
+            f"DEVIATION: stairway: the hook {HOOK} gave no rows for {table} at {at}, so it was "
+            "left as it was"
+        )
+    state = (
+        "as it was"
+        if emptied_at is None
+        else f"empty, as the check's own cleanup left it at revision {emptied_at}"
+    )
+    if cause == "key":
+        return (
+            f"DEVIATION: stairway: {table} was left {state} at {at}, since its keys need a new "
+            f"row in {detail}, which {detail} does not take"
+            + (
+                ""
+                if target_emptied_at is None
+                else f", as the check's own cleanup emptied it at revision {target_emptied_at}, so "
+                f"{table} is not checked for lost data at those revisions"
+            )
+        )
+    ask = (
+        f"if it can take no more rows, answer [] for it from the hook {HOOK}, otherwise give a row "
+        "it accepts"
+        if emptied_at is None
+        else "it holds no rows only because of the check's own cleanup: a row it accepts next "
+        f"to the rows it held, from the hook {HOOK}, keeps the tables keyed to it checked, and "
+        "a table that admits a single row has no such row"
+    )
+    return (
+        f"DEVIATION: stairway: {table} was left {state} at {at}, since the database refused the "
+        f"check's row on {detail}; {ask}"
+    )
 
 
 def _raised(tried: Sequence[str]) -> str:

@@ -299,9 +299,15 @@ For each revision, with `P` the schema before it:
    its parent; Alembic's version table, wherever `env.py` puts it, gets nothing. Values come from one counter, so
    they do not repeat in one walk while their type has room: booleans and enum values take the first value of
    their type, and times, narrow numbers, short strings, bit strings, network addresses and smallints wrap round,
-   so a unique column of such a type gets its values from the hook. A
-   table that cannot be filled fails here, naming it with the database's error; a cycle of keys that may not be
-   null names the tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
+   so a unique column of such a type gets its values from the hook. Each table is filled inside a savepoint of its
+   own. A table that already holds rows — a singleton a revision seeds, say — or that the check's own cleanup
+   emptied and no fill has given a row since, whose generated row the database refuses on the table's own unique,
+   primary-key, check or exclusion constraint or unique index, is left as it was. So is a table with generated rows
+   whose keys that may not be null need a new row in a table that takes none, when it holds rows in the same sense,
+   or when the table it needs takes none only because the check's own cleanup emptied it (see the limits). The
+   report names each table left, with the constraint, as a deviation. Any other
+   refusal fails here, naming the table and the database's error; a cycle of keys that may not be null names the
+   tables of the cycle. An insert that returns no row — a trigger or rule kept it out or put it
    elsewhere — fails here too, since the check could not find the row again.
 3. **`downgrade`** — the revision alone is undone (a merge un-merges into its parents; what it names in
    `depends_on` stays applied). The schema after it must be `P` — schemas, extensions and their versions, tables
@@ -469,12 +475,13 @@ Called once per run with `--suite-noise`; the noisy run refuses to start without
 start when one is not local; the report lists them, or says none were declared.
 
 `pytest_suite_migration_rows(revision, table, serial)`: the rows the migration check's stairway puts into `table`
-(`schema.table`) after `revision`. Asked once per table per fill, before the generator; the first answer wins.
+(`schema.table`) after `revision`. Asked before the generator, at the table's turn in each fill, and again with a
+new `serial` whenever another table's key needs a further row of it; an empty list holds for the rest of the fill.
 `None` lets the generator fill the table. A list of mappings fills it, each row overriding the generated values of
 the columns it names; a value is anything psycopg sends, cast to the column's type. `serial` is a number the walk
-never gives twice, to build unique values from. An empty list, rows that are not mappings, a column the table does
-not have, an answer that is not a list of rows, an exception the hook raises, or rows the database refuses fail
-step `rows`, naming the table.
+never gives twice, to build unique values from. An empty list leaves the table as it is, unfilled, and the report
+names it. Rows that are not mappings, a column the table does not have, an answer that is not a list of rows, an
+exception the hook raises, or rows the database refuses fail step `rows`, naming the table.
 
 `pytest_suite_reset_state()`: put back what a test may have left in the process — caches, rate limiters,
 singletons. Called after the teardown of every test, in every process. The report counts the hooks it found.
@@ -522,6 +529,17 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   refused downgrade: the cleanup fails `downgrade` with the database's error. Getting past such a trigger takes
   the rights of the table's owner, which the check does not take.
 - A table whose insert trigger or rule puts the row elsewhere (partitioning by triggers) cannot be filled.
+- Once a refused downgrade makes the check empty a seeded table that refuses every generated row, that table stays
+  empty until a later revision puts rows into it, and the tables whose key that may not be null points at it are
+  left unfilled: the downgrades at those revisions are not checked for lost data in that table or in them, and the
+  report says so on their lines. For a table that admits more rows than its seeds (a lookup whose check refuses the
+  generated code, say), a row it accepts from `pytest_suite_migration_rows`, next to its seeds, avoids this: the
+  refill puts that row back, and the tables keyed to it get rows again. For a table that admits a single row (a
+  singleton), no answer avoids it in this release: a row collides with its seed at the fills before the cleanup, and
+  an empty list makes the tables keyed to it fail instead. The emptied table's own line says the same.
+- A table a revision creates empty and only a later revision seeds (a singleton, say) refuses the check's row while
+  it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
+  `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.
 - Coverage floors and mutation sampling.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in

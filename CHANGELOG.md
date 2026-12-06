@@ -4,10 +4,10 @@
 
 - The stairway no longer fails a correct chain on a table that already holds rows — a singleton a revision seeds,
   say — when the database refuses the check's generated row on the table's own unique, primary-key, check or
-  exclusion constraint or unique index. Such a table is left as it was, and so is a table whose keys that may not
-  be null need a new row in it; the report names each one as a deviation, with the constraint. A table the
-  check's own cleanup emptied counts as holding rows. Each table is filled inside a savepoint of its own, with its
-  deferrable keys checked before the savepoint is released.
+  exclusion constraint or unique index. Such a table is left as it was, and so is a table whose keys that may not be
+  null need a new row in it; the report names each one as a deviation, with the constraint. A table the check's own
+  cleanup emptied, and that no fill has given a row since, counts as holding rows. Each table is filled inside a
+  savepoint of its own, with its deferrable keys checked before the savepoint is released.
 - A table whose keys need a new row in a seeded table the check's own cleanup emptied is left too; its line says
   it is not checked for lost data at those revisions, and README limits say when a hook row avoids this.
 - An empty list from the hook `pytest_suite_migration_rows` is no longer an error: it leaves the table as it is,

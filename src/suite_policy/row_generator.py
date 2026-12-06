@@ -20,7 +20,7 @@ A table that holds rows when its turn comes, or that the walk's own cleanup empt
 has given a row since (:attr:`RowGenerator.emptied`), whose generated row the database refuses on
 the table's own unique, primary-key, check or exclusion constraint or unique index, is left as it
 was and recorded in :attr:`RowGenerator.left`. So is a table with generated rows whose keys that
-may not be null need a new row in a table that takes none, when that table counts as holding rows
+may not be null need a new row in a table that takes none, when it itself counts as holding rows
 in the same way, or when the table at the end of the chain takes none only because the walk's own
 cleanup emptied it. Any other table neither the generator nor the hook can fill raises
 :class:`CannotFill` with the table and the database's error.

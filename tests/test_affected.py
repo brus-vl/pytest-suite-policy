@@ -272,6 +272,28 @@ def test_a_folder_outside_git_refuses_the_run(suite: pytest.Pytester) -> None:
     assert result.ret == pytest.ExitCode.USAGE_ERROR
 
 
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "suite_affected_map = templates/* = app/rendering.py",
+        "suite_affected_map = templates/* = test/render",
+        "suite_affected_loads = tests/test_money.py = app/plugin",
+    ],
+    ids=["a file that is not there", "a folder that is not there", "a loads target"],
+)
+def test_a_path_in_a_setting_that_names_no_python_refuses_the_run(
+    project: pytest.Pytester, setting: str
+) -> None:
+    project.makeini(INI + f"{setting}\n")
+    commit(project.path, {"templates/a.html": "<p>a</p>\n"})
+    write(project.path, {"templates/a.html": "<p>b</p>\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(
+        ["*neither a Python file of the project nor a folder that holds one*"]
+    )
+
+
 # --- Loads by name ---------------------------------------------------------------------------
 
 REGISTRY = (
@@ -397,6 +419,136 @@ def test_a_relative_import_and_a_walk_of_a_package_are_followed(tmp_path: Path) 
     assert selection.by_name == ()
 
 
+def test_a_module_named_in_one_word_to_a_loading_call_or_pytest_plugins_is_an_import(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "fixtures_db.py": "",
+        "settings.py": "",
+        "app/__init__.py": "",
+        "app/load.py": "import importlib\n\nSETTINGS = importlib.import_module('settings')\n",
+        "tests/a/conftest.py": "pytest_plugins = ['fixtures_db']\n",
+        "tests/a/test_a.py": "def test_a(db):\n    pass\n",
+        "tests/test_load.py": "import app.load\n",
+        "tests/test_lost.py": "import importlib\n\nimportlib.import_module('nowhere_at_all')\n",
+        "tests/test_other.py": "import os\n",
+    }
+    plugins = decided(tmp_path, files, {"fixtures_db.py": "x = 1\n"})
+    assert not plugins.everything
+    assert plugins.selects("tests/a/test_a.py", reaches_database=False)
+    assert not plugins.selects("tests/test_load.py", reaches_database=False)
+    settings = Project(tmp_path, list(files), Rules()).select("HEAD", ["settings.py"])
+    assert "tests/test_load.py" in settings.files
+    # A name neither in the project nor installed is loaded in a way the selection cannot see.
+    assert "tests/test_lost.py" in settings.files
+    assert "tests/test_other.py" not in settings.files
+    assert settings.by_name == (
+        "tests/test_lost.py (line 3: loads 'nowhere_at_all', neither in the project nor installed)",
+    )
+
+
+def test_a_file_named_by_a_constant_is_an_import(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/plugins/__init__.py": "",
+        "app/plugins/fx.py": "",
+        "app/other.py": "",
+        "scripts/gate.py": "print('gate')\n",
+        "tests/test_fx.py": "from importlib.util import spec_from_file_location\n\n"
+        "SPEC = spec_from_file_location('fx', 'app/plugins/fx.py')\n",
+        "tests/test_gate.py": "from pathlib import Path\n\n"
+        "SCRIPT = Path(__file__).parents[1] / 'scripts' / 'gate.py'\n",
+        "tests/test_other.py": "import app.other\n",
+    }
+    selection = decided(tmp_path, files, {"app/plugins/fx.py": "x = 1\n"})
+    assert "tests/test_fx.py" in selection.files
+    assert "tests/test_other.py" not in selection.files
+    assert selection.by_name == ()
+    gate = Project(tmp_path, list(files), Rules()).select("HEAD", ["scripts/gate.py"])
+    assert not gate.everything
+    assert "tests/test_gate.py" in gate.files
+    assert "tests/test_fx.py" not in gate.files
+
+
+def test_a_mapped_python_file_nothing_imports_selects_what_the_map_names(tmp_path: Path) -> None:
+    files = {
+        "scripts/host/env.py": "",
+        "tests/test_host.py": "import os\n",
+        "tests/test_other.py": "import os\n",
+    }
+    rules = Rules(mapping=(("scripts/host/*", ("tests/test_host.py",)),))
+    selection = decided(tmp_path, files, {"scripts/host/env.py": "x = 1\n"}, rules)
+    assert not selection.everything
+    assert selection.files == frozenset({"scripts/host/env.py", "tests/test_host.py"})
+
+
+def test_a_map_target_deleted_by_the_change_itself_is_still_a_target(tmp_path: Path) -> None:
+    files = {
+        "templates/a.html": "<p>a</p>\n",
+        "tests/test_render.py": "import os\n",
+        "tests/test_other.py": "import os\n",
+    }
+    git(tmp_path, "init", "-q")
+    commit(tmp_path, files)
+    (tmp_path / "tests/test_render.py").unlink()
+    write(tmp_path, {"templates/a.html": "<p>b</p>\n"})
+    rules = Rules(mapping=(("templates/*", ("tests/test_render.py",)),))
+    selection = decide(tmp_path, "HEAD", rules)
+    assert not selection.everything
+    assert not selection.selects("tests/test_other.py", reaches_database=False)
+
+
+def test_the_init_of_a_test_package_is_a_dependency_of_its_tests(tmp_path: Path) -> None:
+    files = {
+        "tests/__init__.py": "",
+        "tests/unit/__init__.py": "VALUE = 1\n",
+        "tests/unit/test_x.py": "def test_x():\n    pass\n",
+        "tests/unit/test_y.py": "from tests.unit import VALUE\n",
+        "tests/other/__init__.py": "",
+        "tests/other/test_z.py": "def test_z():\n    pass\n",
+    }
+    selection = decided(tmp_path, files, {"tests/unit/__init__.py": "VALUE = 2\n"})
+    assert {"tests/unit/test_x.py", "tests/unit/test_y.py"} <= selection.files
+    assert "tests/other/test_z.py" not in selection.files
+
+
+def test_a_loader_makes_no_file_nothing_imports_a_file_some_test_runs(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/celery_app.py": "def autodiscover(packages):\n    pass\n\nautodiscover(['app'])\n",
+        "app/tasks.py": "",
+        "app/loading/__init__.py": "",
+        "app/loading/registry.py": "from importlib.util import module_from_spec\n"
+        "from importlib.util import spec_from_file_location\n"
+        "\n\ndef discover(folder):\n    for path in folder.glob('*.py'):\n"
+        "        module_from_spec(spec_from_file_location(path.stem, path))\n",
+        "app/loading/plugins/fx.py": "",
+        "tests/test_tasks.py": "import app.celery_app\n",
+        "tests/test_registry.py": "from pathlib import Path\n"
+        "from app.loading.registry import discover\n\n"
+        "def test_it():\n    discover(Path(__file__).parent / 'plugins')\n",
+        "tests/plugins/fake_plugin.py": "",
+        "tests/test_arch.py": "import ast\nfrom pathlib import Path\n\n"
+        "TREES = [ast.parse(p.read_text()) for p in Path('app').iterdir()]\n",
+    }
+    # A test reading every source as data does not run a framework's discovery of app/tasks.py.
+    tasks = decided(tmp_path, files, {"app/tasks.py": "x = 1\n"})
+    assert tasks.everything.startswith("app/tasks.py is Python that no test")
+    # Which files the product's loader runs is unknown, its own folder's or the tests' data.
+    project = Project(tmp_path, list(files), Rules())
+    for changed in ("tests/plugins/fake_plugin.py", "app/loading/plugins/fx.py"):
+        selection = project.select("HEAD", [changed])
+        assert selection.everything.startswith(f"{changed} is Python that no test")
+    # Said in suite_affected_loads, it is an import of the loader.
+    rules = Rules(loads=(("app/loading/registry.py", ("app/loading/plugins", "tests/plugins")),))
+    declared = Project(tmp_path, list(files), rules)
+    for changed in ("tests/plugins/fake_plugin.py", "app/loading/plugins/fx.py"):
+        selection = declared.select("HEAD", [changed])
+        assert not selection.everything
+        assert "tests/test_registry.py" in selection.files
+        assert "tests/test_tasks.py" not in selection.files
+
+
 def test_python_outside_the_rootdir_runs_everything(tmp_path: Path) -> None:
     git(tmp_path, "init", "-q")
     commit(tmp_path, {"shared/money.py": "", "backend/tests/test_one.py": "import os\n"})
@@ -440,6 +592,7 @@ MIGRATIONS = {
     "tests/test_clock.py": "import app.clock\n",
     "tests/support.py": 'ALEMBIC_INI = "alembic.ini"\n',
     "tests/test_schema.py": "import support\n",
+    "tests/test_copy.py": 'from pathlib import Path\n\nHOST = Path("..") / "migrations"\n',
 }
 
 
@@ -461,7 +614,9 @@ def test_the_migration_check_runs_when_the_migrations_change(
     assert selection.migration_check is check
     assert selection.schema is schema
     assert selection.selects("alembic.ini", reaches_database=True) is check
-    assert ("tests/test_schema.py" in selection.files) is schema
+    # Code naming the environment depends on all of it: support code, a test that copies it.
+    assert ("tests/test_schema.py" in selection.files) is check
+    assert ("tests/test_copy.py" in selection.files) is check
     assert selection.selects("tests/test_clock.py", reaches_database=False) is (
         changed == "app/clock.py"
     )
@@ -479,6 +634,34 @@ def test_migration_sources_change_the_schema(tmp_path: Path) -> None:
     assert selection.schema
     assert selection.selects("tests/test_unit.py", reaches_database=True)
     assert not selection.selects("tests/test_unit.py", reaches_database=False)
+
+
+@pytest.mark.parametrize(
+    "command", ["python scripts/migrate.py", "uv run python -m scripts.migrate"], ids=["file", "-m"]
+)
+def test_a_module_the_migration_command_runs_changes_the_schema(
+    tmp_path: Path, command: str
+) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/models.py": "",
+        "app/clock.py": "",
+        "scripts/migrate.py": "import app.models\n",
+        "tests/test_db.py": "import app.clock\n",
+        "tests/test_unit.py": "import os\n",
+    }
+    rules = Rules(migration_command=command)
+    models = decided(tmp_path, files, {"app/models.py": "x = 1\n"}, rules)
+    assert not models.everything
+    assert models.schema
+    assert models.selects("tests/test_db.py", reaches_database=True)
+    assert not models.selects("tests/test_unit.py", reaches_database=False)
+    project = Project(tmp_path, list(files), rules)
+    script = project.select("HEAD", ["scripts/migrate.py"])
+    assert not script.everything
+    assert script.schema
+    clock = project.select("HEAD", ["app/clock.py"])
+    assert not clock.schema
 
 
 def test_a_revision_change_runs_database_tests_and_leaves_unit_tests(

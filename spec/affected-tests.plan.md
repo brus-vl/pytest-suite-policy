@@ -22,7 +22,7 @@ its layout known, and this package is already the place that knows the kinds of 
 | grimp (under import-linter) | a fast import graph of one installed package | Builds the graph of importable packages, not of a test tree that is often not a package, nor of strings naming modules; and the package's only runtime dependency is pytest. |
 
 Decision: write it, on the standard library's `ast`, with no new dependency. The selection is stateless: every
-run reads git and the working tree and builds the graph again (about a second per thousand files). What makes it
+run reads git and the working tree and builds the graph again (about two seconds per thousand files). What makes it
 worth having over pytest-impacted is the direction of every default: when the graph cannot see a dependency, the
 run is the whole suite and the report names the file that caused it.
 
@@ -128,4 +128,44 @@ Raising the version pin in products; TypeScript; who runs the option and when.
 
 ## Result
 
-(filled in after the measurements)
+Measured on 2026-12-08 and 2026-12-09, read-only, in throwaway clones with their own databases; nothing was committed
+to a product. For each commit, oldest first, the whole suite ran at that commit, then the selection against the
+commit's parent. A test "missed" is one that fails in the whole run, passed in the parent's whole run, and was not
+selected. The counts below are recomputed with the final code; the selected run times were taken with the code of
+the day, which selected somewhat more, so the time ratios are an upper bound. The machine was shared and heavily
+loaded during the runs, which shows in the timing tests.
+
+| Product | Commits | Tests per run | Selected | Time, selected of whole | Whole suite | Missed |
+|---|---|---|---|---|---|---|
+| entryway | 30 | about 150 | 1,029 of 4,514 (23%) | 749 s of 914 s (82%) | 0 commits | 3, none caused by an import |
+| tenantry | 30 | about 100 | 2,197 of 3,006 (73%) | 747 s of 706 s (106%) | 0 commits | 0 |
+| family-budget backend | 2 (a whole run takes 30–45 minutes) | 28,757 | 17,004 of 57,514 (30%) | 2,635 s of 4,358 s (60%) | 0 commits | 2, both timing tests |
+
+The declarations each product needed:
+
+- entryway and tenantry: `suite_affected_ignore` for documentation and repository metadata (`*.md`, `docs/*`,
+  `plan.json`, `typings/*`, `LICENSE`, `NOTICE`, `Makefile`, `.gitleaks.toml`, `.github/*`).
+- family-budget: `suite_affected_ignore = .claude/*` and `suite_affected_map` sending documentation, specifications,
+  `web/*` and `scripts/*.sh` to `tests/nfr`, `deploy/*` to `tests/nfr` and `tests/acceptance/delivery`, and
+  `services/*` to the relay and gateway acceptance tests. Without the map every one of these files runs the whole
+  suite, which is the safe answer and the reason the map exists.
+
+What the numbers say:
+
+- The misses are not dependencies the graph failed to see. In entryway two are parametrisations of an index drift
+  test that pass and fail across unrelated commits, and the third depends on the order xdist runs tests in (an
+  `import_module("scripts.migration_rows")` fails with `No module named 'scripts'` only in some orders). In
+  family-budget both are timing tests in `tests/nfr` that failed in the whole run of a one-line change to
+  `app/delivery/wallet_connections.py`; dozens of their neighbours failed the same way on the loaded machine.
+- On the large suite the selection pays: a third of the tests and about 60% of the time on ordinary commits. The
+  time falls less than the count because database setup, collection and the slowest tests stay in.
+- On small suites it does not pay. tenantry's core is its schema, so most changes reach most tests, and a run of a
+  hundred tests is dominated by fixed costs; the selected run took longer than the whole one.
+- family-budget has 96 files that load modules by name. They make `tests/acceptance/delivery` run on every change
+  to product code. Declaring what they load with `suite_affected_loads` is the next thing that would shrink its
+  selection.
+- Building the graph took about 4 seconds on family-budget's 1,918 files.
+
+Found while measuring, and fixed in this branch: a product module that runs `sys.executable` (tenantry's
+`src/tenantry/migrations.py`) made every test-only change select the database tests. Loaders in product code now
+count only when product code changed.

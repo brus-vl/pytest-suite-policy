@@ -34,7 +34,8 @@ services:
       start_interval: 100ms
 
   tests:
-    image: ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+    # Not the slim image: --suite-affected reads the change from git, and its tests run git.
+    image: ghcr.io/astral-sh/uv:python3.13-bookworm
     profiles: [tests]
     depends_on:
       postgres:

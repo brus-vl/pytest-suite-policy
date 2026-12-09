@@ -396,7 +396,7 @@ pytest --suite-affected main
 
 The change is every file that differs between `REF` and the working tree — committed, staged and unstaged, deleted
 ones included — and every untracked file git does not ignore. A ref git does not know, or a rootdir outside a git
-work tree, refuses the run. The selection keeps no state: each run reads git and the project's Python files again
+work tree, refuses the run; so does a test environment without `git`. The selection keeps no state: each run reads git and the project's Python files again
 (about two seconds per thousand files) and builds their import graph with the standard library's `ast`.
 
 What a change selects:

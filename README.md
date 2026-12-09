@@ -419,7 +419,9 @@ Code that loads modules by a name the graph cannot read — `import_module`, `__
 `run_path`, `spec_from_file_location`, `walk_packages`, `iter_modules`, `entry_points` on anything but a string
 constant, a module-level constant, a loop over a module-level tuple of constants, or `pkg.__path__` of a project
 package — and code that reads the source as data (`ast.parse`, `grimp`, `importlinter`, a `*.py` glob) or starts
-Python through `sys.executable`, is affected by every Python change. The report names such files;
+Python through `sys.executable`, is affected by every Python change — when it lies in a top folder that holds
+tests, by any change, and elsewhere by a change outside those folders, since product code does not load test code.
+The report names such files;
 `suite_affected_loads = file = path [path …]` says what one of them loads instead.
 
 The whole suite runs, and the report names the file, when the change holds:

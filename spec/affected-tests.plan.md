@@ -68,7 +68,8 @@ a string constant, a module-level string constant, or a loop over a module-level
 `walk_packages`/`iter_modules` over `pkg.__path__` of a project package counts as importing every module under it.
 Code that reads the source as data (`ast.parse`, `grimp`, `importlinter`, a `*.py` glob) and code that starts
 Python by `sys.executable` count too. Such a file is affected by every Python change unless `suite_affected_loads`
-names what it loads.
+names what it loads; one outside the top folders that hold tests only by a change outside them (added during
+measurement: a migration runner in a library's own code made every test-only commit look like a schema change).
 
 S5. **Whole-suite fallbacks**, each naming the file:
 - a change to the project's configuration or lock file: `pyproject.toml`, `setup.cfg`, `setup.py`, `tox.ini`,

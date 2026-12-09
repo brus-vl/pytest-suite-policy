@@ -349,6 +349,22 @@ def test_a_module_level_constant_and_a_string_naming_a_module_are_imports(tmp_pa
     assert "tests/test_constant.py" not in files_after.files
 
 
+def test_a_loader_in_product_code_is_not_affected_by_a_change_of_test_code(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/runner.py": "import sys\n\nPYTHON = sys.executable\n",
+        "app/clock.py": "",
+        "tests/test_runner.py": "import app.runner\n",
+        "tests/test_clock.py": "import app.clock\n",
+        "tests/test_walk.py": "from pathlib import Path\n\nFILES = Path('app').rglob('*.py')\n",
+    }
+    selection = decided(tmp_path, files, {"tests/test_clock.py": "import app.clock  # now\n"})
+    assert "tests/test_runner.py" not in selection.files
+    assert {"tests/test_clock.py", "tests/test_walk.py"} <= selection.files
+    product = Project(tmp_path, list(files), Rules()).select("HEAD", ["app/clock.py"])
+    assert {"tests/test_runner.py", "tests/test_walk.py", "tests/test_clock.py"} <= product.files
+
+
 def test_a_deleted_module_selects_the_tests_that_import_it(tmp_path: Path) -> None:
     files = {
         "app/__init__.py": "",

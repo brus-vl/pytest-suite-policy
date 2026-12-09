@@ -406,6 +406,12 @@ class Project:
                 self.suffixes.setdefault(dotted.rpartition(".")[2], set()).add(dotted)
         self.alembic, self.script_location = self._migration_environment()
         self.plugins = self._plugins()
+        # The top folders that hold tests: code there is test code, which product code never loads.
+        self.test_folders = {
+            path.partition("/")[0] if "/" in path else ""
+            for path in self.python
+            if self._is_test_file(path)
+        }
         self.edges: dict[str, set[str]] = {}
         self.by_name: dict[str, list[str]] = {}
         for path in self.python:
@@ -596,6 +602,9 @@ class Project:
             fnmatch.fnmatchcase(path, pattern) for pattern in CONFIGURATION_PATTERNS
         )
 
+    def _in_tests(self, path: str) -> bool:
+        return "" in self.test_folders or path.partition("/")[0] in self.test_folders
+
     def _in_sources(self, path: str) -> bool:
         return any(
             _under(path, Path(source).as_posix().strip("/"))
@@ -663,7 +672,15 @@ class Project:
                     "suite_affected_ignore names it",
                     ignored,
                 )
-        loaders = sorted(self.by_name) if any(seed.endswith(".py") for seed in seeds) else []
+        changed_python = [seed for seed in seeds if seed.endswith(".py")]
+        product_changed = any(not self._in_tests(seed) for seed in changed_python)
+        # A loader in product code is affected by a change of product code; a loader in test code
+        # (a test that walks every module, say) by any change.
+        loaders = sorted(
+            path
+            for path in self.by_name
+            if changed_python and (product_changed or self._in_tests(path))
+        )
         loaded = self._reach(loaders)
         affected = self._reach(seeds) | loaded
         for path in affected:

@@ -10,6 +10,7 @@ from typing import Literal
 import pytest
 
 from suite_policy import database
+from suite_policy.affected import Selection
 from suite_policy.settings import Settings
 
 Role = Literal["controller", "worker", "single"]
@@ -59,6 +60,10 @@ class RunState:
     # The migration check's report lines, gathered from the call reports of its tests.
     migration_deviations: list[str] = field(default_factory=list)
     migration_summary: list[str] = field(default_factory=list)
+    # --suite-affected: the decision, and the tests collected and selected (from a worker under
+    # xdist).
+    affected: Selection | None = None
+    affected_counts: tuple[int, int] | None = None
 
 
 def settings_of(config: pytest.Config) -> Settings:

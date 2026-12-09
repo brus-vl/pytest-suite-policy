@@ -1,0 +1,475 @@
+"""--suite-affected runs the tests a change affects, and the whole suite when it cannot tell.
+
+Each test builds a small project in a git repository, commits it, changes something, and checks what
+runs. The decision itself is tested directly where an inner suite would only repeat it.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from suite_policy.affected import Project, Rules, Selection, decide
+
+pytestmark = pytest.mark.integration
+
+INI = """
+[pytest]
+strict = true
+suite_env_prefixes = none
+suite_migrate = none
+pythonpath = .
+"""
+
+UNIT = "import pytest\n\npytestmark = pytest.mark.unit\n\n"
+
+PROJECT = {
+    "app/__init__.py": "",
+    "app/money.py": "def add(a, b):\n    return a + b\n",
+    "app/report.py": "from app.money import add\n\n\ndef total(values):\n    return sum(values)\n",
+    "app/clock.py": "def now():\n    return 0\n",
+    "tests/test_money.py": UNIT + "from app.money import add\n\n\ndef test_add():\n"
+    "    assert add(1, 2) == 3\n",
+    "tests/test_report.py": UNIT + "from app.report import total\n\n\ndef test_total():\n"
+    "    assert total([1, 2]) == 3\n",
+    "tests/test_clock.py": UNIT + "from app.clock import now\n\n\ndef test_now():\n"
+    "    assert now() == 0\n",
+    "tests/sub/conftest.py": "import pytest\n\n\n@pytest.fixture\ndef answer():\n    return 42\n",
+    "tests/sub/test_in_sub.py": UNIT + "def test_answer(answer):\n    assert answer == 42\n",
+}
+
+
+def git(path: Path, *arguments: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Suite",
+            "-c",
+            "user.email=suite@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *arguments,
+        ],
+        cwd=path,
+        check=True,
+        capture_output=True,
+    )
+
+
+def write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text))
+
+
+def commit(root: Path, files: dict[str, str] | None = None) -> None:
+    if files:
+        write(root, files)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "state")
+
+
+@pytest.fixture
+def project(suite: pytest.Pytester) -> pytest.Pytester:
+    """A committed project of four tests: money, report (which imports money), clock, and one in a
+    folder with a conftest.py of its own."""
+    suite.makeini(INI)
+    git(suite.path, "init", "-q")
+    write(suite.path, PROJECT)
+    # What pytester itself leaves in the folder is not part of the project.
+    (suite.path / ".gitignore").write_text(
+        "__pycache__/\n.pytest_cache/\nrunpytest-*\nstdout\nstderr\n"
+    )
+    commit(suite.path)
+    return suite
+
+
+def affected_line(result: pytest.RunResult) -> list[str]:
+    return [line for line in result.outlines if "affected since" in line]
+
+
+# --- Without the option ----------------------------------------------------------------------
+
+
+def test_without_the_option_the_whole_suite_runs_and_nothing_is_said(
+    project: pytest.Pytester,
+) -> None:
+    write(project.path, {"app/money.py": "def add(a, b):\n    return b + a\n"})
+    result = project.runpytest()
+    result.assert_outcomes(passed=4)
+    assert affected_line(result) == []
+
+
+# --- What counts as affected -----------------------------------------------------------------
+
+
+def test_a_changed_module_selects_the_tests_that_import_it_directly_or_through_others(
+    project: pytest.Pytester,
+) -> None:
+    write(project.path, {"app/money.py": "def add(a, b):\n    return b + a\n"})
+    result = project.runpytest("--suite-affected", "HEAD", "-v")
+    result.assert_outcomes(passed=2, deselected=2)
+    result.stdout.fnmatch_lines(["*test_money.py::test_add PASSED*", "*test_report.py::*PASSED*"])
+    result.stdout.fnmatch_lines(["*affected since HEAD: 2 of 4 tests selected; 1 files changed*"])
+
+
+def test_a_change_that_breaks_a_test_far_away_is_caught(project: pytest.Pytester) -> None:
+    write(project.path, {"app/money.py": "def add(a, b):\n    return a - b\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=1, failed=1, deselected=2)
+
+
+def test_a_committed_change_is_seen_against_an_older_ref(project: pytest.Pytester) -> None:
+    commit(project.path, {"app/clock.py": "def now():\n    return 0  # midnight\n"})
+    result = project.runpytest("--suite-affected", "HEAD~1")
+    result.assert_outcomes(passed=1, deselected=3)
+
+
+def test_a_changed_test_file_selects_itself(project: pytest.Pytester) -> None:
+    write(
+        project.path,
+        {
+            "tests/test_clock.py": PROJECT["tests/test_clock.py"]
+            + "\n\ndef test_more():\n    pass\n"
+        },
+    )
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=2, deselected=3)
+
+
+def test_an_untracked_test_file_is_seen(project: pytest.Pytester) -> None:
+    write(project.path, {"tests/test_new.py": UNIT + "def test_new():\n    pass\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=1, deselected=4)
+
+
+def test_a_changed_conftest_selects_its_folder_and_nothing_else(
+    project: pytest.Pytester,
+) -> None:
+    write(project.path, {"tests/sub/conftest.py": PROJECT["tests/sub/conftest.py"] + "\n# note\n"})
+    result = project.runpytest("--suite-affected", "HEAD", "-v")
+    result.assert_outcomes(passed=1, deselected=3)
+    result.stdout.fnmatch_lines(["*tests/sub/test_in_sub.py::test_answer PASSED*"])
+
+
+def test_a_conftest_that_imports_a_changed_module_selects_its_folder(
+    project: pytest.Pytester,
+) -> None:
+    commit(
+        project.path,
+        {"tests/sub/conftest.py": "import app.clock\n" + PROJECT["tests/sub/conftest.py"]},
+    )
+    write(project.path, {"app/clock.py": "def now():\n    return 1 - 1\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=2, deselected=2)
+
+
+def test_a_root_conftest_runs_everything_and_the_report_says_why(
+    project: pytest.Pytester,
+) -> None:
+    write(project.path, {"conftest.py": "# the root\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ["*affected since HEAD: 4 of 4 tests selected*the whole suite: conftest.py at the rootdir*"]
+    )
+
+
+def test_a_root_conftest_that_imports_a_changed_module_runs_everything(
+    project: pytest.Pytester,
+) -> None:
+    commit(project.path, {"conftest.py": "import app.clock\n"})
+    write(project.path, {"app/clock.py": "def now():\n    return 1 - 1\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(["*the whole suite: conftest.py at the rootdir imports*"])
+
+
+# --- Fallbacks -------------------------------------------------------------------------------
+
+
+def test_an_unmapped_non_python_file_runs_everything_and_is_named(
+    project: pytest.Pytester,
+) -> None:
+    commit(project.path, {"data/rates.csv": "usd,1\n"})
+    write(project.path, {"data/rates.csv": "usd,2\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ["*the whole suite: data/rates.csv is not Python, and neither suite_affected_map nor*"]
+    )
+
+
+def test_an_ignored_file_affects_nothing_and_the_run_passes(project: pytest.Pytester) -> None:
+    commit(project.path, {"docs/guide.md": "# Guide\n"})
+    project.makeini(INI + "suite_affected_ignore = docs/*\n")
+    git(project.path, "add", "-A")
+    git(project.path, "commit", "-q", "-m", "ignore docs")
+    write(project.path, {"docs/guide.md": "# The guide\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(deselected=4)
+    result.stdout.fnmatch_lines(
+        ["*affected since HEAD: 0 of 4 tests selected; 1 files changed, 1 ignored*"]
+    )
+
+
+def test_a_mapped_file_selects_what_the_map_names(project: pytest.Pytester) -> None:
+    commit(project.path, {"data/rates.csv": "usd,1\n"})
+    project.makeini(INI + "suite_affected_map = data/*.csv = app/money.py\n")
+    git(project.path, "add", "-A")
+    git(project.path, "commit", "-q", "-m", "map rates")
+    write(project.path, {"data/rates.csv": "usd,2\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=2, deselected=2)
+
+
+def test_the_project_configuration_runs_everything_whatever_is_ignored(
+    project: pytest.Pytester,
+) -> None:
+    project.makeini(INI + "suite_affected_ignore = *\n")
+    commit(project.path, {"pyproject.toml": "[project]\nname = 'x'\n"})
+    write(project.path, {"pyproject.toml": "[project]\nname = 'y'\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ["*the whole suite: pyproject.toml is the project's configuration*"]
+    )
+
+
+def test_the_ini_file_pytest_read_runs_everything(project: pytest.Pytester) -> None:
+    project.makeini(INI + "suite_budgets = unit=0.5\n")
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(["*the whole suite: tox.ini is the project's configuration*"])
+
+
+def test_python_that_nothing_reaches_runs_everything(project: pytest.Pytester) -> None:
+    commit(project.path, {"scripts/tool.py": "print('tool')\n"})
+    write(project.path, {"scripts/tool.py": "print('the tool')\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ["*the whole suite: scripts/tool.py is Python that no test, conftest.py or migration*"]
+    )
+
+
+def test_an_unknown_ref_refuses_the_run(project: pytest.Pytester) -> None:
+    result = project.runpytest("--suite-affected", "no-such-branch")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["*--suite-affected no-such-branch: git knows no commit*"])
+
+
+def test_a_folder_outside_git_refuses_the_run(suite: pytest.Pytester) -> None:
+    suite.makeini(INI)
+    suite.makepyfile(test_one=UNIT + "def test_one():\n    pass\n")
+    result = suite.runpytest("--suite-affected", "HEAD")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+
+
+# --- Loads by name ---------------------------------------------------------------------------
+
+REGISTRY = (
+    UNIT
+    + """\
+import importlib
+import os
+
+
+def test_loads():
+    for name in os.environ.get("REGISTRY_MODULES", "").split():
+        importlib.import_module(name)
+"""
+)
+
+
+def test_a_computed_import_makes_its_file_run_on_any_python_change(
+    project: pytest.Pytester,
+) -> None:
+    commit(project.path, {"tests/test_registry.py": REGISTRY})
+    write(project.path, {"app/clock.py": "def now():\n    return 1 - 1\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=2, deselected=3)
+    result.stdout.fnmatch_lines(
+        [
+            "*run on any Python change, as they load modules by name*"
+            "tests/test_registry.py (line 11: import_module()*"
+        ]
+    )
+
+
+def test_a_declaration_of_what_a_file_loads_narrows_it(project: pytest.Pytester) -> None:
+    project.makeini(INI + "suite_affected_loads = tests/test_registry.py = app/money.py\n")
+    commit(project.path, {"tests/test_registry.py": REGISTRY})
+    write(project.path, {"app/clock.py": "def now():\n    return 1 - 1\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=1, deselected=4)
+    write(project.path, {"app/money.py": "def add(a, b):\n    return b + a\n"})
+    result = project.runpytest("--suite-affected", "HEAD")
+    result.assert_outcomes(passed=4, deselected=1)
+
+
+# --- The decision, directly ------------------------------------------------------------------
+
+
+def decided(
+    root: Path, files: dict[str, str], change: dict[str, str], rules: Rules | None = None
+) -> Selection:
+    git(root, "init", "-q")
+    commit(root, files)
+    write(root, change)
+    return decide(root, "HEAD", rules or Rules())
+
+
+def test_a_module_level_constant_and_a_string_naming_a_module_are_imports(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/clock.py": "",
+        "app/money.py": "",
+        "app/jobs.py": "",
+        "tests/test_constant.py": 'import importlib\nMODULE = "app.clock"\n\n'
+        "def test_it():\n    importlib.import_module(MODULE)\n",
+        "tests/test_loop.py": 'import importlib\nMODULES = ("app.money",)\n\n'
+        "def test_it():\n    for name in MODULES:\n        importlib.import_module(name)\n",
+        "tests/test_patch.py": "from unittest import mock\n\ndef test_it():\n"
+        '    mock.patch("app.jobs.run")\n',
+    }
+    selection = decided(tmp_path, files, {"app/clock.py": "x = 1\n"})
+    assert not selection.everything
+    assert "tests/test_constant.py" in selection.files
+    assert {"tests/test_loop.py", "tests/test_patch.py"}.isdisjoint(selection.files)
+    assert selection.by_name == ()
+    files_after = Project(tmp_path, list(files), Rules()).select("HEAD", ["app/jobs.py"])
+    assert "tests/test_patch.py" in files_after.files
+    assert "tests/test_constant.py" not in files_after.files
+
+
+def test_a_deleted_module_selects_the_tests_that_import_it(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/legacy.py": "",
+        "tests/test_legacy.py": "from app import legacy\n",
+        "tests/test_other.py": "import os\n",
+    }
+    git(tmp_path, "init", "-q")
+    commit(tmp_path, files)
+    (tmp_path / "app/legacy.py").unlink()
+    selection = decide(tmp_path, "HEAD", Rules())
+    assert not selection.everything
+    assert selection.selects("tests/test_legacy.py", reaches_database=False)
+    assert not selection.selects("tests/test_other.py", reaches_database=False)
+
+
+def test_a_relative_import_and_a_walk_of_a_package_are_followed(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "",
+        "app/plugins/__init__.py": "",
+        "app/plugins/fx.py": "",
+        "app/core.py": "from .plugins import fx\n",
+        "tests/test_core.py": "import app.core\n",
+        "tests/test_walk.py": "import pkgutil\nimport importlib\nimport app.plugins as plugins\n\n"
+        "def test_it():\n    for one in pkgutil.walk_packages(plugins.__path__):\n"
+        "        importlib.import_module(one.name)\n",
+    }
+    selection = decided(tmp_path, files, {"app/plugins/fx.py": "x = 1\n"})
+    assert {"tests/test_core.py", "tests/test_walk.py"} <= selection.files
+    assert selection.by_name == ()
+
+
+# --- The migration environment ---------------------------------------------------------------
+
+MIGRATIONS = {
+    "alembic.ini": "[alembic]\nscript_location = %(here)s/migrations\n",
+    "migrations/env.py": "from app import models\n",
+    "migrations/versions/0001_first.py": "from app import seeds\n",
+    "app/__init__.py": "",
+    "app/models.py": "",
+    "app/seeds.py": "",
+    "app/clock.py": "",
+    "tests/test_clock.py": "import app.clock\n",
+    "tests/support.py": 'ALEMBIC_INI = "alembic.ini"\n',
+    "tests/test_schema.py": "import support\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("changed", "check", "schema"),
+    [
+        ("migrations/versions/0001_first.py", True, True),
+        ("app/seeds.py", True, True),
+        ("migrations/env.py", True, True),
+        ("app/models.py", True, False),
+        ("app/clock.py", False, False),
+    ],
+)
+def test_the_migration_check_runs_when_the_migrations_change(
+    tmp_path: Path, changed: str, check: bool, schema: bool
+) -> None:
+    selection = decided(tmp_path, MIGRATIONS, {changed: "# changed\n"})
+    assert not selection.everything
+    assert selection.migration_check is check
+    assert selection.schema is schema
+    assert selection.selects("alembic.ini", reaches_database=True) is check
+    assert ("tests/test_schema.py" in selection.files) is schema
+    assert selection.selects("tests/test_clock.py", reaches_database=False) is (
+        changed == "app/clock.py"
+    )
+
+
+def test_migration_sources_change_the_schema(tmp_path: Path) -> None:
+    files = {"schema/base.sql": "create table t ();\n", "tests/test_unit.py": "import os\n"}
+    selection = decided(
+        tmp_path,
+        files,
+        {"schema/base.sql": "create table u ();\n"},
+        Rules(migration_sources=("schema",)),
+    )
+    assert not selection.everything
+    assert selection.schema
+    assert selection.selects("tests/test_unit.py", reaches_database=True)
+    assert not selection.selects("tests/test_unit.py", reaches_database=False)
+
+
+def test_a_revision_change_runs_database_tests_and_leaves_unit_tests(
+    project: pytest.Pytester,
+) -> None:
+    commit(
+        project.path,
+        {
+            "alembic.ini": "[alembic]\nscript_location = migrations\n",
+            "migrations/env.py": "",
+            "migrations/versions/0001_first.py": "revision = '0001'\n",
+            "tests/test_rows.py": "import pytest\n\n\n@pytest.mark.database\n"
+            "def test_rows():\n    pass\n",
+        },
+    )
+    write(project.path, {"migrations/versions/0001_first.py": "revision = '0001'  # first\n"})
+    result = project.runpytest("--suite-affected", "HEAD", "-v")
+    result.assert_outcomes(passed=1, deselected=4)
+    result.stdout.fnmatch_lines(["*tests/test_rows.py::test_rows PASSED*"])
+
+
+# --- xdist -----------------------------------------------------------------------------------
+
+
+def test_under_xdist_the_selection_and_its_line_are_the_same(project: pytest.Pytester) -> None:
+    write(project.path, {"app/money.py": "def add(a, b):\n    return b + a\n"})
+    result = project.runpytest_subprocess("-n", "2", "--suite-affected", "HEAD")
+    result.assert_outcomes(passed=2)
+    lines = affected_line(result)
+    assert len(lines) == 1
+    assert "2 of 4 tests selected" in lines[0]
+
+
+def test_under_xdist_nothing_affected_passes(project: pytest.Pytester) -> None:
+    project.makeini(INI + "suite_affected_ignore = *.md\n")
+    commit(project.path, {"notes.md": "a\n"})
+    write(project.path, {"notes.md": "b\n"})
+    result = project.runpytest_subprocess("-n", "2", "--suite-affected", "HEAD")
+    assert result.ret == pytest.ExitCode.OK
+    assert "0 of 4 tests selected" in affected_line(result)[0]

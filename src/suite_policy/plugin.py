@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from suite_policy import (
+    affected,
     channels,
     database,
     hang,
@@ -44,6 +45,7 @@ from suite_policy.run import (
 from suite_policy.settings import Settings, add_ini, read
 
 FOOTPRINT_SHARE_LIMIT = 5.0
+AFFECTED_KEY = "suite_policy_affected"
 
 
 RERUN_PLUGINS = ("rerunfailures", "flaky")
@@ -76,6 +78,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Build the migrated template again even if one is kept for this state of the "
         "migrations (suite_migration_sources)",
+    )
+    group.addoption(
+        "--suite-affected",
+        action="store",
+        default=None,
+        metavar="REF",
+        help="Run only the tests affected by the files changed between the git ref REF and the "
+        "working tree (untracked files included); the whole suite when the change cannot be mapped",
     )
 
 
@@ -151,6 +161,7 @@ def pytest_configure(config: pytest.Config) -> None:
     state = RunState(role=role, run=run, ci=_ci(config), noise=config.getoption("--suite-noise"))
     config.stash[STATE] = state
 
+    _decide_affected(config, settings, state)
     _set_up_database(config, settings, state)
     if role != "worker":
         config.pluginmanager.register(
@@ -159,6 +170,32 @@ def pytest_configure(config: pytest.Config) -> None:
     if settings.network_gate and role != "controller":
         allowed = network.allowed_addresses(settings.database_env, settings.network_allow_hosts)
         state.exits.enter_context(network.block_outbound_connections(allowed))
+
+
+def _decide_affected(config: pytest.Config, settings: Settings, state: RunState) -> None:
+    ref = config.getoption("--suite-affected")
+    if ref is None:
+        return
+    root = config.rootpath
+    configuration: tuple[str, ...] = ()
+    if config.inipath is not None:
+        configuration = (os.path.relpath(config.inipath, root).replace(os.sep, "/"),)
+    rules = affected.Rules(
+        ignore=settings.affected_ignore,
+        mapping=settings.affected_map,
+        loads=settings.affected_loads,
+        test_files=tuple(str(pattern) for pattern in config.getini("python_files")),
+        python_path=tuple(
+            os.path.relpath(path, root).replace(os.sep, "/") for path in config.getini("pythonpath")
+        ),
+        alembic_config=settings.alembic_config,
+        migration_sources=settings.migration_sources,
+        configuration=configuration,
+    )
+    try:
+        state.affected = affected.decide(root, str(ref), rules)
+    except affected.AffectedRefused as error:
+        raise pytest.UsageError(f"suite-policy: --suite-affected {ref}: {error}") from error
 
 
 def _set_up_database(config: pytest.Config, settings: Settings, state: RunState) -> None:
@@ -336,6 +373,34 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     state = config.stash[STATE]
     for item in items:
         _classify(item, config.rootpath, settings, state)
+    if state.affected is not None:
+        _select_affected(config, settings, state, state.affected, items)
+
+
+def _select_affected(
+    config: pytest.Config,
+    settings: Settings,
+    state: RunState,
+    selection: affected.Selection,
+    items: list[pytest.Item],
+) -> None:
+    """Keep the tests the change affects (README: Affected tests); a test of no kind may reach the
+    database."""
+    no_database = settings.pure_kinds | settings.no_database_kinds
+    kept: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for item in items:
+        path = os.path.relpath(item.path, config.rootpath).replace(os.sep, "/")
+        kind = item.stash.get(KIND, "")
+        chosen = kept if selection.selects(path, kind not in no_database) else deselected
+        chosen.append(item)
+    state.affected_counts = (len(items), len(kept))
+    workeroutput = getattr(config, "workeroutput", None)
+    if workeroutput is not None:
+        workeroutput[AFFECTED_KEY] = [len(items), len(kept)]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
 
 
 def _directories(item: pytest.Item, root: Path) -> tuple[str, ...]:
@@ -421,11 +486,23 @@ class Aggregator:
         if skipped and kind in self.settings.required_kinds:
             state.skipped_required.append((report.nodeid, _skip_reason(report)))
 
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: object, error: object) -> None:
+        """Under xdist the workers collect; every one of them collects the same tests."""
+        output = getattr(node, "workeroutput", {})
+        counts = output.get(AFFECTED_KEY)
+        if counts and self.state.affected_counts is None:
+            self.state.affected_counts = (int(counts[0]), int(counts[1]))
+
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         state = self.state
         failed = bool(state.overruns) or (state.ci and bool(state.skipped_required))
         if failed and session.exitstatus == pytest.ExitCode.OK:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        counts = state.affected_counts
+        nothing_affected = counts is not None and counts[0] > 0 and counts[1] == 0
+        if nothing_affected and session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+            session.exitstatus = pytest.ExitCode.OK
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.section("suite policy")
@@ -454,6 +531,7 @@ def _summary_lines(state: RunState, settings: Settings, config: pytest.Config) -
     yield from hermetic.summary_lines(config)
     yield from channels.summary_lines(config)
     yield from migration_check.summary_lines(config)
+    yield from _affected_lines(state)
     if state.database_url is not None or (state.role == "controller" and state.stale_checked):
         yield f"database per process from {state.database_source}, run {state.run}"
         if state.stack:
@@ -508,6 +586,25 @@ def _summary_lines(state: RunState, settings: Settings, config: pytest.Config) -
         )
         for nodeid, reason in state.skipped_required[:20]:
             yield f"  {nodeid}: {reason}"
+
+
+def _affected_lines(state: RunState) -> Iterator[str]:
+    selection = state.affected
+    if selection is None:
+        return
+    counts = state.affected_counts
+    tests = f"{counts[1]} of {counts[0]} tests selected" if counts else "no tests collected"
+    changed = len(selection.changed)
+    ignored = f", {selection.ignored} ignored" if selection.ignored else ""
+    line = f"affected since {selection.ref}: {tests}; {changed} files changed{ignored}"
+    if selection.everything:
+        line += f"; the whole suite: {selection.everything}"
+    yield line
+    if selection.by_name and not selection.everything:
+        yield (
+            f"  run on any Python change, as they load modules by name (suite_affected_loads "
+            f"narrows them): {', '.join(selection.by_name)}"
+        )
 
 
 def _footprint_lines(state: RunState, ordered: list[str]) -> Iterator[str]:

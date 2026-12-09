@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from suite_policy.affected import parse_pairs
+
 DEFAULT_KINDS = (
     "unit",
     "application",
@@ -133,6 +135,20 @@ def add_ini(parser: pytest.Parser) -> None:
         "suite_migration_forward_only",
         "Revisions released before downgrades were required: upgraded with rows, never undone",
     )
+    lines(
+        "suite_affected_ignore",
+        "--suite-affected: patterns of files whose change no test depends on",
+    )
+    lines(
+        "suite_affected_map",
+        "--suite-affected: `pattern = path [path ...]`; a changed file that matches counts as a "
+        "change to the paths (a folder: every Python file under it)",
+    )
+    lines(
+        "suite_affected_loads",
+        "--suite-affected: `file = path [path ...]`; the modules the file loads by a name the "
+        "selection cannot read are those under the paths",
+    )
     text("suite_lock_timeout", "lock_timeout of the package's connections", DEFAULT_LOCK_TIMEOUT)
     text(
         "suite_hang_factor",
@@ -171,6 +187,9 @@ class Settings:
     alembic_config: str
     migration_compare: bool
     migration_forward_only: tuple[str, ...]
+    affected_ignore: tuple[str, ...]
+    affected_map: tuple[tuple[str, tuple[str, ...]], ...]
+    affected_loads: tuple[tuple[str, tuple[str, ...]], ...]
 
     @property
     def migrate_command(self) -> str:
@@ -234,6 +253,13 @@ def _hang_factor(config: pytest.Config) -> float:
     return factor
 
 
+def _pairs(config: pytest.Config, name: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    try:
+        return parse_pairs(_lines(config, name, ()), name)
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+
+
 def read(config: pytest.Config) -> Settings:
     kinds = _lines(config, "suite_kinds", DEFAULT_KINDS)
     stale = config.getini("suite_database_stale_hours")
@@ -273,4 +299,7 @@ def read(config: pytest.Config) -> Settings:
         alembic_config=str(config.getini("suite_alembic_config")).strip() or DEFAULT_ALEMBIC_CONFIG,
         migration_compare=bool(config.getini("suite_migration_compare")),
         migration_forward_only=_lines(config, "suite_migration_forward_only", ()),
+        affected_ignore=_lines(config, "suite_affected_ignore", ()),
+        affected_map=_pairs(config, "suite_affected_map"),
+        affected_loads=_pairs(config, "suite_affected_loads"),
     )

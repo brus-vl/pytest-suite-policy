@@ -8,11 +8,18 @@
   the schema does. The change is read from git, uncommitted and untracked files included; nothing is kept between
   runs. The whole suite runs, and the report names the file, for the project's configuration or lock file, a root
   `conftest.py`, a module of a pytest plugin the project loads, a non-Python file nobody declared, and Python that no
-  test reaches. Code that loads modules by a
-  computed name, reads the source as data or starts Python through `sys.executable` runs on every Python change.
-  The report gains a line with the tests selected of the tests collected. Without the option nothing changes.
+  test reaches through imports, whatever loaders the project has. Code that loads modules by a computed name, by a
+  name neither in the project nor installed, reads the source as data or starts Python through `sys.executable` runs
+  on every Python change. The report gains a line with the tests selected of the tests collected. Without the
+  option nothing changes.
+- Besides imports, the graph reads module names given as constants to `import_module`, `__import__`,
+  `run_module`, `importorskip` and `pytest_plugins` (a one-word name too), constant paths given to `run_path` and
+  `spec_from_file_location`, strings naming a project `.py` file or the migration environment's folder, and the
+  `__init__.py` of every package around a file. The modules the `suite_migrate` command imports count as part of the
+  schema.
 - New settings `suite_affected_ignore`, `suite_affected_map` and `suite_affected_loads` declare what the import
-  graph cannot see.
+  graph cannot see. A path on the right of `suite_affected_map` or `suite_affected_loads` that names no Python file
+  of the project refuses the run.
 
 ## 0.8.1 — unreleased
 

@@ -20,9 +20,10 @@ import re
 import subprocess
 import sys
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 CONFIGURATION_FILES = frozenset(
     {
@@ -197,7 +198,7 @@ def _constant_strings(node: ast.expr) -> bool:
     return False
 
 
-class _Reader(ast.NodeVisitor):
+class _Reader:
     def __init__(self) -> None:
         self.source = Source()
         # name -> whether every binding of it is a string constant (or a loop over constants)
@@ -208,6 +209,27 @@ class _Reader(ast.NodeVisitor):
         self.loops: list[tuple[str, ast.expr]] = []
         # Loop variables over a walk of a package: their ``.name`` is a module of that package.
         self.walks: set[str] = set()
+
+    def read(self, tree: ast.AST) -> None:
+        """One pass over every node: cheaper than a visitor's recursion on a large project."""
+        handlers: dict[type[ast.AST], Callable[[Any], None]] = {
+            ast.Import: self.visit_Import,
+            ast.ImportFrom: self.visit_ImportFrom,
+            ast.Constant: self.visit_Constant,
+            ast.Assign: self.visit_Assign,
+            ast.AnnAssign: self.visit_AnnAssign,
+            ast.For: self.visit_For,
+            ast.AsyncFor: self.visit_For,
+            ast.comprehension: self.visit_comprehension,
+            ast.arg: self.visit_arg,
+            ast.withitem: self.visit_withitem,
+            ast.Attribute: self.visit_Attribute,
+            ast.Call: self.visit_Call,
+        }
+        for node in ast.walk(tree):
+            handler = handlers.get(type(node))
+            if handler is not None:
+                handler(node)
 
     def bind(self, target: ast.expr, constant: bool) -> None:
         if isinstance(target, ast.Name):
@@ -257,19 +279,15 @@ class _Reader(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             self.bind(target, _constant_strings(node.value))
-        self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self.bind(node.target, node.value is not None and _constant_strings(node.value))
-        self.generic_visit(node)
 
-    def visit_For(self, node: ast.For) -> None:
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
         self.loop(node.target, node.iter)
-        self.generic_visit(node)
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
         self.loop(node.target, node.iter)
-        self.generic_visit(node)
 
     def loop(self, target: ast.expr, iterated: ast.expr) -> None:
         if isinstance(target, ast.Name):
@@ -285,7 +303,6 @@ class _Reader(ast.NodeVisitor):
     def visit_withitem(self, node: ast.withitem) -> None:
         if node.optional_vars is not None:
             self.bind(node.optional_vars, False)
-        self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if (
@@ -294,13 +311,11 @@ class _Reader(ast.NodeVisitor):
             and node.value.id == "sys"
         ):
             self.source.by_name.append(f"line {node.lineno}: starts Python through sys.executable")
-        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         name = _call_name(node)
         if name in LOADING_CALLS or name in {"parse", "glob", "rglob"}:
             self.calls.append((node, name))
-        self.generic_visit(node)
 
 
 def _first_argument(call: ast.Call, *keywords: str) -> ast.expr | None:
@@ -319,7 +334,7 @@ def read_source(text: str) -> Source:
     except (SyntaxError, ValueError):
         return Source(by_name=["cannot be parsed"])
     reader = _Reader()
-    reader.visit(tree)
+    reader.read(tree)
     # A loop variable is a constant when every loop over it iterates over constants.
     for name, iterated in reader.loops:
         reader.bindings.setdefault(name, []).append(reader.constant(iterated))

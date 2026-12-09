@@ -381,6 +381,17 @@ def test_a_relative_import_and_a_walk_of_a_package_are_followed(tmp_path: Path) 
     assert selection.by_name == ()
 
 
+def test_python_outside_the_rootdir_runs_everything(tmp_path: Path) -> None:
+    git(tmp_path, "init", "-q")
+    commit(tmp_path, {"shared/money.py": "", "backend/tests/test_one.py": "import os\n"})
+    write(tmp_path, {"shared/money.py": "x = 1\n"})
+    selection = decide(tmp_path / "backend", "HEAD", Rules())
+    assert selection.everything.startswith("../shared/money.py is Python outside the rootdir")
+    ignored = decide(tmp_path / "backend", "HEAD", Rules(ignore=("../shared/*",)))
+    assert not ignored.everything
+    assert ignored.files == frozenset()
+
+
 # --- The migration environment ---------------------------------------------------------------
 
 MIGRATIONS = {

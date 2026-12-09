@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0 — unreleased
+
+- `--suite-affected REF` runs the tests the change since `REF` affects: changed test files, test modules that
+  import a changed module directly or through others, everything under a changed `conftest.py` or one that imports
+  a changed module, the migration check when the migrations change, and every test that reaches the database when
+  the schema does. The change is read from git, uncommitted and untracked files included; nothing is kept between
+  runs. The whole suite runs, and the report names the file, for the project's configuration or lock file, a root
+  `conftest.py`, a non-Python file nobody declared, and Python that no test reaches. Code that loads modules by a
+  computed name, reads the source as data or starts Python through `sys.executable` runs on every Python change.
+  The report gains a line with the tests selected of the tests collected. Without the option nothing changes.
+- New settings `suite_affected_ignore`, `suite_affected_map` and `suite_affected_loads` declare what the import
+  graph cannot see.
+
 ## 0.8.1 — unreleased
 
 - The stairway no longer fails a correct chain on a table that already holds rows — a singleton a revision seeds,

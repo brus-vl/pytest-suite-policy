@@ -611,6 +611,12 @@ class Project:
             for targets in mapped:
                 for target in targets:
                     seeds |= self._expand(target)
+            if path.startswith("../") and path.endswith(".py"):
+                return everything(
+                    f"{path} is Python outside the rootdir, where the selection does not look; "
+                    "name it in suite_affected_ignore if no test depends on it",
+                    ignored,
+                )
             environment = self.in_migration_environment(path)
             if environment or self._in_sources(path):
                 migration = schema = True

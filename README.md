@@ -24,6 +24,7 @@ touch a database works without either.
   - [Time budgets and hangs](#time-budgets-and-hangs)
   - [The checkout's own stack](#the-checkouts-own-stack)
   - [The migration check](#the-migration-check)
+- [Affected tests](#affected-tests)
 - [The report](#the-report)
 - [Settings](#settings)
 - [Fixtures](#fixtures)
@@ -37,7 +38,7 @@ touch a database works without either.
 
 ```toml
 [dependency-groups]
-dev = ["pytest-suite-policy[sqlalchemy]>=0.8,<0.9"]
+dev = ["pytest-suite-policy[sqlalchemy]>=0.9,<0.10"]
 
 [tool.pytest.ini_options]
 strict = true
@@ -50,7 +51,7 @@ The `postgres` extra brings psycopg 3, enough for a database per process; `sqlal
 transaction fixtures; `alembic` adds Alembic for [the migration check](#the-migration-check). To use a version that is not on PyPI yet, pin a tag of this repository:
 
 ```toml
-dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.8.0"]
+dev = ["pytest-suite-policy[sqlalchemy] @ git+https://github.com/brus-vl/pytest-suite-policy@v0.9.0"]
 ```
 
 It needs Python 3.12 or later and pytest 9 or later. The hard limit on hanging tests needs `SIGALRM`, so it is
@@ -383,6 +384,89 @@ left out, and when `migration` is not in `suite_required_kinds`, since then a sk
 fail CI. A run with the check on refuses a value other than `alembic`, a configuration file that does not exist, a
 `suite_kinds` without `migration`, and a missing Alembic or SQLAlchemy.
 
+## Affected tests
+
+While a change is being made, most of a large suite cannot fail because of it. `--suite-affected REF` runs the tests
+the change affects and leaves the rest out; the whole suite still runs before a merge. Without the option nothing
+changes.
+
+```bash
+pytest --suite-affected main
+```
+
+The change is every file that differs between `REF` and the working tree — committed, staged and unstaged, deleted
+ones included — and every untracked file git does not ignore. A ref git does not know, or a rootdir outside a git
+work tree, refuses the run; so does a test environment without `git` or where `git` cannot read the repository (see
+"What it does not do yet"). The selection keeps no state: each run reads git and the project's Python files again
+(about two seconds per thousand files) and builds their import graph with the standard library's `ast`.
+
+What a change selects:
+
+- **A changed test file**, and **a test module that imports a changed module**, directly or through other
+  modules. An import is `import a.b`, `from a import b` (with every package `__init__.py` on the way, and `a/b.py`
+  when `b` is a module), a relative import, and a string constant that names a project module
+  (`"app.jobs.reconcile"`, `"app.jobs:main"`) — which covers `mock.patch` targets and `python -m` in a subprocess.
+  A module name given as a constant to `import_module`, `__import__`, `run_module` or `pytest.importorskip`, or
+  listed in `pytest_plugins`, is an import even without a dot (`"settings"`). A string that is a project `.py`
+  file's path, or the end of one (`root / "scripts" / "gate.py"`), and a constant path given to `run_path` or
+  `spec_from_file_location` are imports of that file. Every file also depends on the `__init__.py` of each package
+  around it, a test file's too. Names resolve against the rootdir, `src/`, pytest's `pythonpath` and the folder
+  pytest puts on `sys.path` for a test outside a package.
+- **Everything under a `conftest.py`** that changed or imports a changed module.
+- **The migration check**, when the Alembic configuration file, anything under its `script_location`, or a module
+  the revisions or `env.py` import changes, or a file of `suite_migration_sources`.
+- **Every test that reaches the database** (a kind outside `suite_pure_kinds` and `suite_no_database_kinds`, or a
+  test of no kind) when the schema changes: a revision, a module a revision imports, `env.py`, the Alembic
+  configuration, a file of `suite_migration_sources`, or a module the `suite_migrate` command runs or imports
+  (`python scripts/migrate.py`, `python -m app.migrate`), since it builds the schema before any test. Code holding
+  the Alembic configuration's file name or the migration folder's name as a string — the support code that builds
+  the schema, a test that copies the environment — depends on the environment and runs on any change to it.
+
+Code that loads modules by a name the graph cannot read — `import_module`, `__import__`, `run_module`,
+`importorskip`, `run_path`, `spec_from_file_location`, `walk_packages`, `iter_modules`, `entry_points` on anything
+but a string constant, a module-level constant, a loop over a module-level tuple of constants, or `pkg.__path__` of
+a project package; a constant name that is neither in the project nor installed; a `pytest_plugins` that is not a
+constant — and code that reads the source as data (`ast.parse`, `grimp`, `importlinter`, a `*.py` glob) or starts
+Python through `sys.executable`, is affected by every Python change — when it lies in a top folder that holds
+tests, by any change, and elsewhere by a change outside those folders, since product code does not load test code.
+The report names such files;
+`suite_affected_loads = file = path [path …]` says what one of them loads instead. Such a loader never stands in for
+an import of a changed file: which files it loads is unknown, so a changed file nothing imports still runs the whole
+suite (below) until a declaration names it.
+
+The whole suite runs, and the report names the file, when the change holds:
+
+- the project's configuration or lock file: `pyproject.toml`, `setup.cfg`, `setup.py`, `tox.ini`, `pytest.ini`,
+  the ini file pytest read, `uv.lock`, `poetry.lock`, `Pipfile`, `Pipfile.lock`, `requirements*.txt`,
+  `constraints*.txt` or `.python-version` at the rootdir, whatever is ignored;
+- a `conftest.py` at the rootdir, changed or importing a changed module;
+- a module of a pytest plugin the project loads — one of its own `pytest11` entry points in `pyproject.toml`, or a
+  module named by `-p` — changed or importing a changed module, since every test runs under it;
+- a file that is not Python, unless `suite_affected_ignore` or `suite_affected_map` names it or it belongs to the
+  migration environment;
+- a Python file that no test, `conftest.py` or migration environment reaches through imports — a script, a module a
+  framework discovers, a test's data folder that a loader runs — unless ignored, mapped, or named on the right of
+  `suite_affected_loads`;
+- a Python file outside the rootdir, unless ignored (a pattern such as `../shared/*`).
+
+A product declares the rest in `[tool.pytest.ini_options]`:
+
+```toml
+suite_affected_ignore = ["docs/*", "*.md", "web/*"]
+suite_affected_map = ["app/locale/* = tests/unit/test_messages.py", "app/templates/* = app/rendering.py"]
+suite_affected_loads = ["app/plugins/registry.py = app/plugins"]
+```
+
+Patterns are `fnmatch` patterns on the path relative to the rootdir, where `*` crosses folders. A mapped file
+counts as a change to each path on the right; a folder there counts as a change to every Python file under it.
+A path on the right of `suite_affected_map` or `suite_affected_loads` that is neither a Python file of the project
+nor a folder holding one refuses the run, naming the setting and the line: a typo there would otherwise select
+nothing.
+
+The report gains a line — `affected since main: 214 of 26924 tests selected; 3 files changed` — with the reason
+when the whole suite ran, and a second line naming the files that ran because they load by name. A run in which
+nothing is affected passes. Under xdist every process decides for itself from the same working tree.
+
 ## The report
 
 Every run ends with a `suite policy` section: tests, call time and setup time per kind, the slowest test of each,
@@ -427,11 +511,15 @@ matches the rules above.
 | `suite_alembic_config` | `alembic.ini`: the Alembic configuration file the check reads, relative to the rootdir |
 | `suite_migration_compare` | `true`; `false` leaves `models_match` out, and the report says so |
 | `suite_migration_forward_only` | none: ids of revisions released before downgrades were required; the stairway upgrades them with rows present and never undoes them, and the report prints each as a deviation |
+| `suite_affected_ignore` | none: patterns of files whose change no test depends on ([Affected tests](#affected-tests)) |
+| `suite_affected_map` | none: `pattern = path [path …]`; a changed file that matches counts as a change to the paths |
+| `suite_affected_loads` | none: `file = path [path …]`; what a file that loads modules by name loads |
 
 Environment variables the package reads: `SUITE_BUDGET_FACTOR` multiplies every budget; `SUITE_POLICY_PG_BIN`
 names the directory with `initdb` and `pg_ctl` when `pg_config` is not on the path.
 
-Command-line options: `--suite-ci` (CI behaviour without the `CI` variable), `--suite-noise` (the noisy run),
+Command-line options: `--suite-ci` (CI behaviour without the `CI` variable), `--suite-affected REF` (the tests
+the change since `REF` affects), `--suite-noise` (the noisy run),
 `--suite-fresh-template` (build the kept template again).
 
 ## Fixtures
@@ -541,6 +629,21 @@ JSON body (`customer.email`), `[]` for every element of a list (`cards[].number`
   it holds none, so `rows` fails at the revision that creates it. Answer `[]` for it from the hook
   `pytest_suite_migration_rows`; a row from the hook would collide with the later seed.
 - Coverage floors and mutation sampling.
+- `--suite-affected` sees what Python imports and what a product declares. It does not see a test that reads a
+  Python file as data without the calls it knows (`open()` on a source path, say), a subprocess that runs a script
+  by a computed path, a dependency an import makes at run time through `sys.path` changes the graph does not
+  resolve, a doctest in a text file, or a fixture a plugin outside the project provides. A test that depends on
+  product code only through such a path is not selected by a change to that code; the whole suite before a merge
+  catches it. Selection is per file: a changed module selects every test in a test file that imports it.
+- `--suite-affected` needs `git` and the repository inside the test environment. A stack that mounts only the
+  project folder into a container (`.:/package:ro`) breaks it in a git worktree: the worktree's `.git` is a file
+  pointing at the main repository's `.git/worktrees/<name>`, outside the mount, and the run is refused with
+  ``git rev-parse --is-inside-work-tree` failed: fatal: not a git repository: <that path>``. Mounting the main
+  repository's `.git` at the same absolute path makes it readable. Where the container's user does not own the
+  mounted folder (Linux, as a rule; Docker Desktop on macOS presents the files as the user's own), git refuses with
+  `detected dubious ownership in repository`; `git config --global --add safe.directory /package` in the image, or
+  `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/package` in the service's environment,
+  lets it read. A slim image without `git` refuses the run too.
 - The migration check runs Alembic only, and has been tried with a synchronous `env.py`; one that runs its
   migrations on an async engine has not been tried. It reads an ini file: Alembic's configuration kept in
   `pyproject.toml` (`[tool.alembic]`) is not read. Alembic 1.19 is the oldest version it supports, and CI runs the

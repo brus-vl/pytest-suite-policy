@@ -33,10 +33,10 @@ def _readme() -> str:
     return (ROOT / "README.md").read_text()
 
 
-def test_the_package_is_version_0_8_1() -> None:
+def test_the_package_is_version_0_9_0() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert isinstance(project, dict)
-    assert project["version"] == "0.8.1"
+    assert project["version"] == "0.9.0"
 
 
 def test_the_changelog_tells_what_the_stairway_added() -> None:

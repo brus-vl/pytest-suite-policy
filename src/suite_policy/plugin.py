@@ -191,6 +191,9 @@ def _decide_affected(config: pytest.Config, settings: Settings, state: RunState)
         alembic_config=settings.alembic_config,
         migration_sources=settings.migration_sources,
         configuration=configuration,
+        plugins=tuple(
+            str(name) for name in config.option.plugins or () if not str(name).startswith("no:")
+        ),
     )
     try:
         state.affected = affected.decide(root, str(ref), rules)

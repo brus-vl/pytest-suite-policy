@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -80,6 +81,8 @@ class Rules:
     alembic_config: str = "alembic.ini"
     migration_sources: tuple[str, ...] = ()
     configuration: tuple[str, ...] = ()
+    # Modules pytest loads as plugins by name (``-p``), besides the project's own entry points.
+    plugins: tuple[str, ...] = ()
 
 
 def parse_pairs(lines: Iterable[str], setting: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -402,6 +405,7 @@ class Project:
                 self.index.setdefault(dotted, set()).add(path)
                 self.suffixes.setdefault(dotted.rpartition(".")[2], set()).add(dotted)
         self.alembic, self.script_location = self._migration_environment()
+        self.plugins = self._plugins()
         self.edges: dict[str, set[str]] = {}
         self.by_name: dict[str, list[str]] = {}
         for path in self.python:
@@ -470,6 +474,21 @@ class Project:
         if target in self.files or target.endswith(".py"):
             return {target}
         return {path for path in self.python if _under(path, target)}
+
+    def _plugins(self) -> set[str]:
+        """Files of the modules pytest loads as plugins: every test runs under them."""
+        names = list(self.rules.plugins)
+        try:
+            project = tomllib.loads((self.root / "pyproject.toml").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            project = {}
+        entry_points = project.get("project", {}).get("entry-points", {}).get("pytest11", {})
+        if isinstance(entry_points, dict):
+            names += [str(value).partition(":")[0].strip() for value in entry_points.values()]
+        found: set[str] = set()
+        for name in names:
+            found |= self._resolve(name, fallback=False)
+        return found
 
     # -- the migration environment -----------------------------------------------------------
 
@@ -662,6 +681,13 @@ class Project:
                     "suite_affected_map or suite_affected_ignore",
                     ignored,
                 )
+        plugins = sorted(self.plugins & affected)
+        if plugins:
+            return everything(
+                f"{plugins[0]} is part of a pytest plugin the project loads (an entry point or "
+                "-p), and every test runs under it",
+                ignored,
+            )
         subtrees = sorted(
             {_parent(path) for path in affected if path.rpartition("/")[2] == "conftest.py"}
         )

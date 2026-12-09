@@ -428,6 +428,8 @@ The whole suite runs, and the report names the file, when the change holds:
   the ini file pytest read, `uv.lock`, `poetry.lock`, `Pipfile`, `Pipfile.lock`, `requirements*.txt`,
   `constraints*.txt` or `.python-version` at the rootdir, whatever is ignored;
 - a `conftest.py` at the rootdir, changed or importing a changed module;
+- a module of a pytest plugin the project loads — one of its own `pytest11` entry points in `pyproject.toml`, or a
+  module named by `-p` — changed or importing a changed module, since every test runs under it;
 - a file that is not Python, unless `suite_affected_ignore` or `suite_affected_map` names it or it belongs to the
   migration environment;
 - a Python file that no test, `conftest.py` or migration environment reaches — a script, or code loaded in a way

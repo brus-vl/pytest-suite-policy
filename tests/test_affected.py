@@ -392,6 +392,25 @@ def test_python_outside_the_rootdir_runs_everything(tmp_path: Path) -> None:
     assert ignored.files == frozenset()
 
 
+def test_a_plugin_of_the_project_runs_everything(tmp_path: Path) -> None:
+    files = {
+        "pyproject.toml": '[project]\nname = "x"\n\n'
+        '[project.entry-points.pytest11]\nx = "app.plug"\n',
+        "app/__init__.py": "",
+        "app/plug.py": "from app import rules\n",
+        "app/rules.py": "",
+        "app/other.py": "",
+        "tests/test_rules.py": "import app.rules\n",
+        "tests/test_other.py": "import app.other\n",
+    }
+    selection = decided(tmp_path, files, {"app/rules.py": "x = 1\n"})
+    assert selection.everything.startswith("app/plug.py is part of a pytest plugin")
+    named = Project(tmp_path, list(files), Rules(plugins=("app.other",))).select(
+        "HEAD", ["app/other.py"]
+    )
+    assert named.everything.startswith("app/other.py is part of a pytest plugin")
+
+
 # --- The migration environment ---------------------------------------------------------------
 
 MIGRATIONS = {

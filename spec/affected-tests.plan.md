@@ -78,7 +78,10 @@ S5. **Whole-suite fallbacks**, each naming the file:
   part of the migration environment;
 - a changed Python file that no test, `conftest.py` or migration environment reaches (a script, or code loaded in a
   way S4 does not see), unless ignored or mapped;
-- a `conftest.py` at the rootdir that changed or is affected.
+- a `conftest.py` at the rootdir that changed or is affected;
+- a module of a pytest plugin the project loads (its own `pytest11` entry points, or `-p`) that changed or is
+  affected (added during measurement: this package's own suite reaches its code only through its entry points);
+- a changed Python file outside the rootdir.
 
 S6. **The migration check** (the tests collected from the Alembic configuration file) is selected when the
 configuration file, any file under its `script_location` (revisions, `env.py`, templates), or a module the

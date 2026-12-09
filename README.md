@@ -397,7 +397,7 @@ pytest --suite-affected main
 The change is every file that differs between `REF` and the working tree — committed, staged and unstaged, deleted
 ones included — and every untracked file git does not ignore. A ref git does not know, or a rootdir outside a git
 work tree, refuses the run. The selection keeps no state: each run reads git and the project's Python files again
-(about a second per thousand files) and builds their import graph with the standard library's `ast`.
+(about two seconds per thousand files) and builds their import graph with the standard library's `ast`.
 
 What a change selects:
 
@@ -433,7 +433,8 @@ The whole suite runs, and the report names the file, when the change holds:
 - a file that is not Python, unless `suite_affected_ignore` or `suite_affected_map` names it or it belongs to the
   migration environment;
 - a Python file that no test, `conftest.py` or migration environment reaches — a script, or code loaded in a way
-  the graph does not see — unless ignored or mapped.
+  the graph does not see — unless ignored or mapped;
+- a Python file outside the rootdir, unless ignored (a pattern such as `../shared/*`).
 
 A product declares the rest in `[tool.pytest.ini_options]`:
 
